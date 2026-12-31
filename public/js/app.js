@@ -7,13 +7,6 @@ import { onTrace, getEntries, stats } from './trace.js';
 
 // Firebase Auth autoriza "localhost", não "127.0.0.1".
 const standaloneUrl = new URL(window.location.href);
-if (standaloneUrl.hostname === '127.0.0.1') {
-  standaloneUrl.hostname = 'localhost';
-  window.location.replace(standaloneUrl.toString());
-} else {
-  boot();
-}
-
 const IN_FRAME = window.self !== window.top;
 const GUIDE_URL = 'https://github.com/kelvynleandrodev/orbita-social/blob/main/ARQUITETURA.md';
 
@@ -1331,5 +1324,13 @@ function boot() {
 
   window.addEventListener('hashchange', router);
   renderChrome();
+  renderSide();
   initAuth();
+}
+
+if (standaloneUrl.hostname === '127.0.0.1') {
+  standaloneUrl.hostname = 'localhost';
+  window.location.replace(standaloneUrl.toString());
+} else {
+  boot();
 }
