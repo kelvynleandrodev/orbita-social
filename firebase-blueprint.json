@@ -25,20 +25,30 @@
     },
     "Post": {
       "title": "Post",
-      "description": "A published photo moment with denormalized author fields and extracted aura color.",
+      "description": "A published photo or video moment with denormalized author fields, lightweight preview/poster, extracted aura color, and pluggable external media reference.",
       "type": "object",
       "properties": {
         "authorId": { "type": "string", "maxLength": 128 },
         "authorHandle": { "type": "string", "maxLength": 20, "pattern": "^[a-z0-9_.]{3,20}$" },
         "authorName": { "type": "string", "maxLength": 40 },
         "authorPhoto": { "type": "string", "maxLength": 500 },
+        "mediaType": { "type": "string", "pattern": "^(image|video)$" },
+        "mediaProvider": { "type": "string", "pattern": "^(inline|gdrive)$" },
+        "mediaRef": { "type": "string", "maxLength": 120 },
+        "mediaMime": { "type": "string", "maxLength": 100 },
+        "mediaSize": { "type": "number" },
+        "mediaDuration": { "type": "number" },
         "image": { "type": "string", "maxLength": 700000 },
         "caption": { "type": "string", "maxLength": 2200 },
         "aura": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
         "filter": { "type": "string", "maxLength": 20 },
         "createdAt": { "type": "timestamp" }
       },
-      "required": ["authorId", "authorHandle", "authorName", "authorPhoto", "image", "caption", "aura", "filter", "createdAt"]
+      "required": [
+        "authorId", "authorHandle", "authorName", "authorPhoto",
+        "mediaType", "mediaProvider", "mediaRef", "mediaMime", "mediaSize", "mediaDuration",
+        "image", "caption", "aura", "filter", "createdAt"
+      ]
     },
     "Spark": {
       "title": "Spark",
@@ -80,20 +90,30 @@
     },
     "Eco": {
       "title": "Eco",
-      "description": "Ephemeral 24-hour vertical photo.",
+      "description": "Ephemeral 24-hour vertical photo or video.",
       "type": "object",
       "properties": {
         "authorId": { "type": "string", "maxLength": 128 },
         "authorHandle": { "type": "string", "maxLength": 20, "pattern": "^[a-z0-9_.]{3,20}$" },
         "authorName": { "type": "string", "maxLength": 40 },
         "authorPhoto": { "type": "string", "maxLength": 500 },
+        "mediaType": { "type": "string", "pattern": "^(image|video)$" },
+        "mediaProvider": { "type": "string", "pattern": "^(inline|gdrive)$" },
+        "mediaRef": { "type": "string", "maxLength": 120 },
+        "mediaMime": { "type": "string", "maxLength": 100 },
+        "mediaSize": { "type": "number" },
+        "mediaDuration": { "type": "number" },
         "image": { "type": "string", "maxLength": 700000 },
         "text": { "type": "string", "maxLength": 120 },
         "aura": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
         "filter": { "type": "string", "maxLength": 20 },
         "createdAt": { "type": "timestamp" }
       },
-      "required": ["authorId", "authorHandle", "authorName", "authorPhoto", "image", "text", "aura", "filter", "createdAt"]
+      "required": [
+        "authorId", "authorHandle", "authorName", "authorPhoto",
+        "mediaType", "mediaProvider", "mediaRef", "mediaMime", "mediaSize", "mediaDuration",
+        "image", "text", "aura", "filter", "createdAt"
+      ]
     },
     "Notification": {
       "title": "Notification",
@@ -118,11 +138,11 @@
   "firestore": {
     "/users/{uid}": { "schema": "User", "description": "Public user profiles keyed by Firebase Auth UID." },
     "/handles/{handle}": { "schema": "Handle", "description": "Unique username lookup table." },
-    "/posts/{postId}": { "schema": "Post", "description": "Published photo moments." },
+    "/posts/{postId}": { "schema": "Post", "description": "Published photo & video moments." },
     "/sparks/{sparkId}": { "schema": "Spark", "description": "Likes keyed by {postId}_{userId}." },
     "/comments/{commentId}": { "schema": "Comment", "description": "Comments on posts." },
     "/follows/{followId}": { "schema": "Follow", "description": "Directed follow edges keyed by {followerId}_{followingId}." },
-    "/ecos/{ecoId}": { "schema": "Eco", "description": "24-hour ephemeral photos." },
+    "/ecos/{ecoId}": { "schema": "Eco", "description": "24-hour ephemeral photos & videos." },
     "/notifications/{notificationId}": { "schema": "Notification", "description": "Private user notifications readable only by recipientId." }
   }
 }

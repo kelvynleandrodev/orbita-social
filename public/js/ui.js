@@ -23,13 +23,17 @@ export const icons = {
   close: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   backstage: svg('<path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="16" r="3"/>'),
   image: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m20 16-4.5-4.5L7 19.5"/>'),
+  video: svg('<rect x="3" y="5.5" width="13.5" height="13" rx="2.5"/><path d="m16.5 10.5 4.5-3v9l-4.5-3z"/>'),
+  play: svg('<polygon points="7,5 19,12 7,19" fill="currentColor" stroke="none"/>'),
+  zoom: svg('<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2M11 8v6M8 11h6"/>'),
+  cloud: svg('<path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 9 3.8 3.8 0 0 0 7 18z"/>'),
   search: svg('<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>'),
   logout: svg('<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 16l-4-4 4-4M6 12h10"/>'),
   back: svg('<path d="M15 5 8 12l7 7"/>'),
   trash: svg('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>'),
   edit: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>'),
   google:
-    '<svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>',
+    '<svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>',
 };
 
 function hueFrom(str = '') {
@@ -38,19 +42,24 @@ function hueFrom(str = '') {
   return h;
 }
 
+export function safeAura(aura, fallback = '#c9b8a6') {
+  return typeof aura === 'string' && /^#[0-9a-fA-F]{6}$/.test(aura) ? aura : fallback;
+}
+
 export function avatar({ photo, name = '', seed = '', size = 40 }) {
-  const style = `width:${size}px;height:${size}px;`;
-  if (photo) {
-    return `<span class="avatar" style="${style}"><img src="${esc(photo)}" alt="" referrerpolicy="no-referrer" loading="lazy"></span>`;
-  }
-  const initials = name
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((p) => p[0].toUpperCase())
-    .join('') || '·';
+  const initials =
+    name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => ([...p][0] || '').toUpperCase())
+      .join('') || '·';
   const h = hueFrom(seed || name);
-  return `<span class="avatar avatar--initials" style="${style}--h:${h};font-size:${Math.round(size * 0.38)}px">${esc(initials)}</span>`;
+  const baseStyle = `width:${size}px;height:${size}px;--h:${h};font-size:${Math.round(size * 0.38)}px`;
+  if (photo) {
+    return `<span class="avatar avatar--initials" style="${baseStyle}"><img src="${esc(photo)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.remove()"><span>${esc(initials)}</span></span>`;
+  }
+  return `<span class="avatar avatar--initials" style="${baseStyle}">${esc(initials)}</span>`;
 }
 
 const rtf = new Intl.RelativeTimeFormat('pt-BR', { numeric: 'auto', style: 'short' });
@@ -70,6 +79,7 @@ export const fmtCount = (n) =>
 
 export function toast(message, { html = false, timeout = 3800 } = {}) {
   const root = document.getElementById('toast-root');
+  if (!root) return;
   const el = document.createElement('div');
   el.className = 'toast';
   el.setAttribute('role', 'status');
@@ -115,16 +125,17 @@ export function openModal(innerHtml, { className = '', onClose, dismissable = tr
   return { el: wrap.querySelector('.modal__panel'), close };
 }
 
-export function confirmDialog(title, body, confirmLabel = 'Confirmar') {
+export function confirmDialog(title, body, confirmLabel = 'Confirmar', { danger = true, details = '' } = {}) {
   return new Promise((resolve) => {
     let answered = false;
     const { el, close } = openModal(
       `<div class="dialog">
         <h2 class="dialog__title">${esc(title)}</h2>
         <p class="dialog__body">${esc(body)}</p>
+        ${details ? `<div class="dialog__details">${details}</div>` : ''}
         <div class="dialog__actions">
           <button class="btn btn--ghost" data-close id="confirm-cancel">Cancelar</button>
-          <button class="btn btn--danger" id="confirm-ok">${esc(confirmLabel)}</button>
+          <button class="btn ${danger ? 'btn--danger' : 'btn--primary'}" id="confirm-ok">${esc(confirmLabel)}</button>
         </div>
       </div>`,
       { className: 'modal--small', onClose: () => !answered && resolve(false) }
@@ -146,5 +157,6 @@ export function friendlyError(err) {
   if (/insufficient permissions|PERMISSION_DENIED/i.test(msg)) return 'Essa ação não é permitida pelas regras da rede.';
   if (/quota|RESOURCE_EXHAUSTED/i.test(msg)) return 'A rede atingiu o limite gratuito de hoje. Tente novamente amanhã.';
   if (/offline|unavailable/i.test(msg)) return 'Sem conexão no momento. Tente de novo.';
-  return msg.length > 160 ? 'Algo deu errado. Tente de novo.' : msg;
+  if (/401 Unauthorized/i.test(msg)) return 'Sua autorização do Google Drive expirou. Clique em Conectar Google Drive novamente.';
+  return msg.length > 180 ? 'Algo deu errado. Tente de novo.' : msg;
 }

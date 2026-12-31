@@ -3,13 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Órbita — Fotos que giram em torno de quem importa</title>
-  <meta name="description" content="Órbita: uma rede social visual de momentos, faíscas e ecos de 24 horas, construída para explorar na prática como funciona a arquitetura de redes sociais.">
+  <title>Órbita — Fotos e vídeos que giram em torno de quem importa</title>
+  <meta name="description" content="Órbita: nossa rede social para guardar e reviver fotos antigas e vídeos entre amigos, com aura de cor, faíscas, ecos de 24h e painel Bastidores.">
+  <meta property="og:title" content="Órbita — Fotos e vídeos entre amigos">
+  <meta property="og:description" content="Compartilhe momentos, fotos antigas e vídeos com seus amigos, solte faíscas e converse ao vivo.">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="pt_BR">
   <meta name="theme-color" content="#f5f1e8">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%231a1815'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%23d95d39'/%3E%3Cellipse cx='32' cy='32' rx='23' ry='11' fill='none' stroke='%23fffdf9' stroke-width='3' transform='rotate(-28 32 32)'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css?v=2">
+  <link rel="stylesheet" href="/styles.css?v=3">
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <div class="shell">
@@ -18,14 +24,18 @@
         <span class="brand__mark"><i></i></span>
         <span class="brand__word">órbita</span>
       </a>
-      <button class="topbar__btn" data-backstage aria-label="Abrir bastidores">
-        <span>Bastidores</span>
-      </button>
+      <div class="topbar__actions">
+        <button class="topbar__btn" data-backstage aria-label="Abrir bastidores">
+          <span>Bastidores</span>
+        </button>
+        <button class="icon-btn topbar__signout" id="topbar-signout" aria-label="Sair" title="Sair" hidden></button>
+      </div>
     </header>
 
     <aside class="rail" id="rail" aria-label="Navegação"></aside>
 
     <main class="main" id="main">
+      <div id="webview-banner"></div>
       <div class="view" id="view"></div>
     </main>
 
@@ -40,6 +50,6 @@
   <div id="modal-root"></div>
   <div class="toast-root" id="toast-root" aria-live="polite"></div>
 
-  <script type="module" src="/js/app.js?v=2"></script>
+  <script type="module" src="/js/app.js?v=3"></script>
 </body>
 </html>

@@ -69,8 +69,13 @@ Para saber quantas faíscas um post tem, não baixamos todos os documentos de `s
 - **Feed e Explorar** usam **pull** (`getDocs`): você lê quando abre. Economiza conexões e bateria.
 - **Comentários e Sinais** usam **push** (`onSnapshot`): o servidor mantém um canal aberto e empurra apenas as mudanças assim que acontecem.
 
-### G) Pipeline de mídia no cliente
-Em redes de foto, tráfego de imagem é o maior custo. Antes de enviar qualquer coisa, `public/js/image.js` redimensiona, aplica a "luz" (filtro) em `<canvas>`, comprime para WebP/JPEG e extrai a cor predominante (**aura**). Em produção com vídeos e fotos em alta resolução, a mídia vai para um **Object Storage** (Cloud Storage / S3) atrás de uma **CDN** (Cloudflare / Cloud CDN), e o banco guarda apenas a URL.
+### G) Mídia > 1 GB e armazenamento plugável (`public/js/storage.js`)
+Em redes sociais de foto e vídeo, **nunca** se guarda um vídeo de 1 GB dentro do banco de dados nem se trafega o arquivo inteiro pelo servidor web (o Cloud Run tem limite de 32 MB por requisição HTTP e o Firestore limita documentos a 1 MB).
+
+Na Órbita implementamos o padrão **Adaptador de Mídia Plugável** (`mediaProvider` + `mediaRef` + miniatura leve no Firestore):
+1. **`inline` (fotos leves):** `public/js/image.js` redimensiona, aplica a "luz" em `<canvas>`, comprime e extrai a **aura**.
+2. **`gdrive` (vídeos e originais > 1 GB, hoje 100% gratuito):** `public/js/storage.js` usa o **Google Drive Resumable Upload** enviando pedaços de **8 MiB** (`file.slice()`) direto do celular para a pasta `"Órbita — Fotos & Vídeos"` no Drive do autor (escopo mínimo `drive.file`). Se a internet oscilar no meio de um vídeo de 2 GB, ele consulta o último byte confirmado (`308 Resume Incomplete`) e retoma de onde parou — sem estourar a memória RAM do celular. No Firestore salvamos apenas a **capa (poster)**, duração, tamanho e `mediaRef` (`fileId`).
+3. **`gcs` (escala futura sem downtime):** quando quiser migrar para **Google Cloud Storage + Cloud CDN + Transcoder**, basta implementar o adaptador `gcs` gerando *V4 Signed URLs* de upload retomável no backend. Como cada post guarda seu `mediaProvider`, posts antigos (`gdrive`) e novos (`gcs`) convivem no mesmo feed sem precisar migrar tudo de uma vez.
 
 ---
 

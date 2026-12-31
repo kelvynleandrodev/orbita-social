@@ -6,13 +6,15 @@ rules_version = '2';
 //     bio (string, <= 160), createdAt (timestamp, immutable). No PII (no email/phone).
 //   - /handles/{handle}: uid (string, == request.auth.uid). Unique username reservation paired atomically with /users/{uid}.
 //   - /posts/{postId}: authorId (string, immutable), authorHandle/authorName/authorPhoto (denormalized from /users/{uid}, immutable),
-//     image (string, 20..700000, data:image/ prefix, immutable), caption (string, <= 2200, mutable by author),
+//     mediaType (image|video, immutable), mediaProvider (inline|gdrive, immutable), mediaRef (empty for inline, Drive fileId for gdrive, immutable),
+//     mediaMime (string <= 100, immutable), mediaSize (int 0..5TiB, immutable), mediaDuration (int 0..86400, immutable),
+//     image (string, 30..700000, jpeg/png/webp base64 data URL, immutable), caption (string, <= 2200, mutable by author),
 //     aura (string, ^#[0-9a-fA-F]{6}$, immutable), filter (enum, immutable), createdAt (timestamp, immutable).
 //   - /sparks/{sparkId} (ID: {postId}_{userId}): postId, userId, postAuthorId (strings <= 128), createdAt (timestamp).
 //   - /comments/{commentId}: postId (string <= 128), authorId/authorHandle/authorName/authorPhoto, text (string 1..500), createdAt (timestamp).
 //   - /follows/{followId} (ID: {followerId}_{followingId}): followerId, followingId (strings <= 128, distinct), createdAt (timestamp).
-//   - /ecos/{ecoId}: authorId/authorHandle/authorName/authorPhoto, image (string 20..700000, data:image/),
-//     text (string <= 120), aura (^#[0-9a-fA-F]{6}$), filter (enum), createdAt (timestamp).
+//   - /ecos/{ecoId}: authorId/authorHandle/authorName/authorPhoto, mediaType/mediaProvider/mediaRef/mediaMime/mediaSize/mediaDuration,
+//     image (string 30..700000, jpeg/png/webp base64 data URL), text (string <= 120), aura (^#[0-9a-fA-F]{6}$), filter (enum), createdAt (timestamp).
 //   - /notifications/{notificationId}: recipientId, actorId, actorHandle, actorName, actorPhoto,
 //     type (spark|comment|follow), postId, commentId, preview (<= 140), read (bool), createdAt (timestamp).
 //
@@ -23,16 +25,16 @@ rules_version = '2';
 //     update/delete: none.
 //   - /posts/{postId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile);
 //     update: author -> [caption] only; delete: author.
-//   - /sparks/{sparkId}: get/list: authenticated; create: authenticated (ID == {postId}_{auth.uid}, target post exists);
+//   - /sparks/{sparkId}: get/list: authenticated; create: authenticated with profile (ID == {postId}_{auth.uid}, target post exists);
 //     update: none; delete: spark owner (userId == auth.uid).
 //   - /comments/{commentId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile, post exists);
 //     update: none; delete: comment author OR target post author.
-//   - /follows/{followId}: get/list: authenticated; create: authenticated (ID == {auth.uid}_{followingId}, no self-follow, target exists);
+//   - /follows/{followId}: get/list: authenticated; create: authenticated with profile (ID == {auth.uid}_{followingId}, no self-follow, target exists);
 //     update: none; delete: follower (followerId == auth.uid).
-//   - /ecos/{ecoId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile);
-//     update: none; delete: eco author.
+//   - /ecos/{ecoId}: get: authenticated (author or < 24h); list: authenticated (author or < 25h);
+//     create: authenticated (authorId == auth.uid, matches profile); update: none; delete: eco author.
 //   - /notifications/{notificationId}: get/list: recipientId == auth.uid only (private);
-//     create: authenticated actor (actorId == auth.uid, recipientId != auth.uid, read == false, matches profile, proof of spark/comment/follow);
+//     create: authenticated actor (actorId == auth.uid, recipientId != auth.uid, read == false, matches profile, deterministic ID & proof);
 //     update: recipientId -> [read] (true) only; delete: recipientId.
 
 service cloud.firestore {
@@ -89,6 +91,17 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128;
     }
 
+    function isValidMediaMeta(data) {
+      return data.mediaType is string && data.mediaType in ['image', 'video']
+        && data.mediaProvider is string && data.mediaProvider in ['inline', 'gdrive']
+        && data.mediaRef is string
+        && ((data.mediaProvider == 'inline' && data.mediaType == 'image' && data.mediaRef == '')
+          || (data.mediaProvider == 'gdrive' && data.mediaRef.matches('^[A-Za-z0-9_-]{10,120}$')))
+        && data.mediaMime is string && data.mediaMime.size() <= 100
+        && data.mediaSize is int && data.mediaSize >= 0 && data.mediaSize <= 5497558138880
+        && data.mediaDuration is int && data.mediaDuration >= 0 && data.mediaDuration <= 86400;
+    }
+
     function matchesOwnProfile(handle, name, photo) {
       return exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.handle == handle
@@ -108,12 +121,21 @@ service cloud.firestore {
     }
 
     function isValidPost(data) {
-      return hasRequiredFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'caption', 'aura', 'filter', 'createdAt'])
-        && hasOnlyAllowedFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'caption', 'aura', 'filter', 'createdAt'])
+      return hasRequiredFields(data, [
+          'authorId', 'authorHandle', 'authorName', 'authorPhoto',
+          'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
+          'image', 'caption', 'aura', 'filter', 'createdAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'authorId', 'authorHandle', 'authorName', 'authorPhoto',
+          'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
+          'image', 'caption', 'aura', 'filter', 'createdAt'
+        ])
         && isValidId(data.authorId)
         && isValidHandle(data.authorHandle)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
         && isValidPhotoUrl(data.authorPhoto)
+        && isValidMediaMeta(data)
         && isValidImageDataUrl(data.image)
         && data.caption is string && data.caption.size() <= 2200
         && isValidAura(data.aura)
@@ -152,12 +174,21 @@ service cloud.firestore {
     }
 
     function isValidEco(data) {
-      return hasRequiredFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'text', 'aura', 'filter', 'createdAt'])
-        && hasOnlyAllowedFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'text', 'aura', 'filter', 'createdAt'])
+      return hasRequiredFields(data, [
+          'authorId', 'authorHandle', 'authorName', 'authorPhoto',
+          'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
+          'image', 'text', 'aura', 'filter', 'createdAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'authorId', 'authorHandle', 'authorName', 'authorPhoto',
+          'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
+          'image', 'text', 'aura', 'filter', 'createdAt'
+        ])
         && isValidId(data.authorId)
         && isValidHandle(data.authorHandle)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
         && isValidPhotoUrl(data.authorPhoto)
+        && isValidMediaMeta(data)
         && isValidImageDataUrl(data.image)
         && data.text is string && data.text.size() <= 120
         && isValidAura(data.aura)
@@ -249,7 +280,11 @@ service cloud.firestore {
       allow update: if isAuthenticated()
         && resource.data.authorId == request.auth.uid
         && isValidPost(request.resource.data)
-        && areImmutableFieldsUnchanged(['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'aura', 'filter', 'createdAt']);
+        && areImmutableFieldsUnchanged([
+          'authorId', 'authorHandle', 'authorName', 'authorPhoto',
+          'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
+          'image', 'aura', 'filter', 'createdAt'
+        ]);
       allow delete: if isAuthenticated()
         && resource.data.authorId == request.auth.uid;
     }

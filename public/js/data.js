@@ -39,6 +39,15 @@ export function getProfile(uid) {
   );
 }
 
+export function listenProfile(uid, onData, onError) {
+  logOp({ kind: 'listen', label: 'Sincronizar meu perfil', path: `users/${uid}`, detail: 'mantém nome e bio atualizados entre abas', ok: true });
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => onData(one(snap)),
+    (err) => onError?.(err)
+  );
+}
+
 export async function getProfileByHandle(handle) {
   const h = handle.toLowerCase();
   const claim = await traced(
@@ -123,19 +132,45 @@ function authorFields(profile) {
   };
 }
 
-export function createPost(profile, { image, caption, aura, filter }) {
+function mediaFields({
+  mediaType = 'image',
+  mediaProvider = 'inline',
+  mediaRef = '',
+  mediaMime = '',
+  mediaSize = 0,
+  mediaDuration = 0,
+} = {}) {
+  return {
+    mediaType,
+    mediaProvider,
+    mediaRef,
+    mediaMime: String(mediaMime || '').slice(0, 100),
+    mediaSize: Math.max(0, Math.round(Number(mediaSize) || 0)),
+    mediaDuration: Math.max(0, Math.round(Number(mediaDuration) || 0)),
+  };
+}
+
+export function createPost(
+  profile,
+  { image, caption, aura, filter, mediaType = 'image', mediaProvider = 'inline', mediaRef = '', mediaMime = '', mediaSize = 0, mediaDuration = 0 }
+) {
   const ref = doc(collection(db, 'posts'));
+  const media = mediaFields({ mediaType, mediaProvider, mediaRef, mediaMime, mediaSize, mediaDuration });
   return traced(
     {
       kind: 'write',
       op: OperationType.CREATE,
-      label: 'Publicar momento',
+      label: media.mediaType === 'video' ? 'Publicar vídeo' : 'Publicar momento',
       path: `posts/${ref.id}`,
-      detail: `imagem ${(image.length / 1024).toFixed(0)} KB + dados do autor copiados (desnormalização)`,
+      detail:
+        media.mediaProvider === 'gdrive'
+          ? `miniatura ${(image.length / 1024).toFixed(0)} KB + referência no Drive (${media.mediaRef.slice(0, 10)}…)`
+          : `imagem ${(image.length / 1024).toFixed(0)} KB + dados do autor copiados (desnormalização)`,
     },
     async () => {
       await setDoc(ref, {
         ...authorFields(profile),
+        ...media,
         image,
         caption,
         aura,
@@ -154,10 +189,21 @@ export function updateCaption(postId, caption) {
   );
 }
 
+/** Apaga o momento e limpa seus comentários antes (enquanto a regra de autoria do post ainda consegue verificar o dono). */
 export function deletePost(postId) {
   return traced(
     { kind: 'write', op: OperationType.DELETE, label: 'Apagar momento', path: `posts/${postId}` },
-    () => deleteDoc(doc(db, 'posts', postId))
+    async () => {
+      try {
+        const snap = await getDocs(query(collection(db, 'comments'), where('postId', '==', postId), limit(400)));
+        if (!snap.empty) {
+          const batch = writeBatch(db);
+          snap.docs.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+        }
+      } catch {}
+      await deleteDoc(doc(db, 'posts', postId));
+    }
   );
 }
 
@@ -183,7 +229,6 @@ export function explorePosts(n = 60) {
 }
 
 const byNewest = (a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
-const byOldest = (a, b) => (a.createdAt?.toMillis?.() || 0) - (b.createdAt?.toMillis?.() || 0);
 
 export function userPosts(uid, n = 60) {
   return traced(
@@ -192,11 +237,18 @@ export function userPosts(uid, n = 60) {
       op: OperationType.LIST,
       label: 'Momentos do perfil',
       path: 'posts',
-      detail: `onde autor == ${uid.slice(0, 6)}…`,
+      detail: `onde autor == ${uid.slice(0, 6)}…, mais recentes primeiro`,
       countDocs: (r) => r.length,
     },
     async () =>
-      snapDocs(await getDocs(query(collection(db, 'posts'), where('authorId', '==', uid), limit(n)))).sort(byNewest)
+      snapDocs(await getDocs(query(collection(db, 'posts'), where('authorId', '==', uid), orderBy('createdAt', 'desc'), limit(n))))
+  );
+}
+
+export function countUserPosts(uid) {
+  return traced(
+    { kind: 'read', op: OperationType.LIST, label: 'Contar momentos', path: 'posts', detail: 'agregação count() no servidor' },
+    async () => (await getCountFromServer(query(collection(db, 'posts'), where('authorId', '==', uid)))).data().count
   );
 }
 
@@ -208,11 +260,13 @@ const chunk = (arr, size) => {
 
 /**
  * Feed "Órbita": modelo fan-out na LEITURA.
- * Buscamos os posts de quem você segue no momento em que abre o feed,
- * em grupos de até 30 autores por consulta, e juntamos tudo ordenado.
+ * Buscamos os posts mais recentes de quem você segue usando índice composto
+ * (authorId + createdAt desc), em grupos de até 30 autores por consulta, e mesclamos.
  */
 export async function feedPosts(authorIds, n = 40) {
-  const groups = chunk(authorIds, 30);
+  const uniqueIds = [...new Set((authorIds || []).filter(Boolean))];
+  if (!uniqueIds.length) return [];
+  const groups = chunk(uniqueIds, 30);
   const results = await Promise.all(
     groups.map((ids, i) =>
       traced(
@@ -221,10 +275,11 @@ export async function feedPosts(authorIds, n = 40) {
           op: OperationType.LIST,
           label: `Montar feed (consulta ${i + 1}/${groups.length})`,
           path: 'posts',
-          detail: `onde autor ∈ [${ids.length} perfis]`,
+          detail: `onde autor ∈ [${ids.length} perfis], mais recentes primeiro`,
           countDocs: (r) => r.length,
         },
-        async () => snapDocs(await getDocs(query(collection(db, 'posts'), where('authorId', 'in', ids), limit(100))))
+        async () =>
+          snapDocs(await getDocs(query(collection(db, 'posts'), where('authorId', 'in', ids), orderBy('createdAt', 'desc'), limit(n))))
       )
     )
   );
@@ -291,7 +346,7 @@ export async function setSpark(post, profile, on) {
       })
   );
   if (post.authorId !== profile.uid) {
-    notify(`spark_${id}`, profile, { recipientId: post.authorId, type: 'spark', postId: post.id }).catch(() => {});
+    notifyOnce(`spark_${id}`, profile, { recipientId: post.authorId, type: 'spark', postId: post.id });
   }
 }
 
@@ -314,7 +369,7 @@ export function listenComments(postId, onData, onError) {
   });
   let first = true;
   return onSnapshot(
-    query(collection(db, 'comments'), where('postId', '==', postId), limit(200)),
+    query(collection(db, 'comments'), where('postId', '==', postId), orderBy('createdAt', 'asc'), limit(200)),
     (snap) => {
       const changes = snap.docChanges().length;
       logOp({
@@ -326,7 +381,7 @@ export function listenComments(postId, onData, onError) {
         ok: true,
       });
       first = false;
-      onData(snapDocs(snap).sort(byOldest));
+      onData(snapDocs(snap));
     },
     (err) => {
       logOp({ kind: 'listen', label: 'Erro ao ouvir comentários', path: 'comments', ok: false, error: err.message });
@@ -424,16 +479,20 @@ export async function setFollow(profile, targetUid, on) {
     { kind: 'write', op: OperationType.CREATE, label: 'Seguir', path: `follows/${id}`, detail: 'aresta do grafo social: eu → perfil' },
     () => setDoc(doc(db, 'follows', id), { followerId: profile.uid, followingId: targetUid, createdAt: serverTimestamp() })
   );
-  notify(`follow_${id}`, profile, { recipientId: targetUid, type: 'follow' }).catch(() => {});
+  notifyOnce(`follow_${id}`, profile, { recipientId: targetUid, type: 'follow' });
 }
 
 // ---------- Ecos (somem em 24h) ----------
 
-export function createEco(profile, { image, text, aura, filter }) {
+export function createEco(
+  profile,
+  { image, text, aura, filter, mediaType = 'image', mediaProvider = 'inline', mediaRef = '', mediaMime = '', mediaSize = 0, mediaDuration = 0 }
+) {
   const ref = doc(collection(db, 'ecos'));
+  const media = mediaFields({ mediaType, mediaProvider, mediaRef, mediaMime, mediaSize, mediaDuration });
   return traced(
     { kind: 'write', op: OperationType.CREATE, label: 'Soltar eco (24h)', path: `ecos/${ref.id}` },
-    () => setDoc(ref, { ...authorFields(profile), image, text, aura, filter, createdAt: serverTimestamp() })
+    () => setDoc(ref, { ...authorFields(profile), ...media, image, text, aura, filter, createdAt: serverTimestamp() })
   );
 }
 
@@ -445,7 +504,8 @@ export function deleteEco(ecoId) {
 }
 
 export async function recentEcos(authorIds) {
-  const cutoff = Timestamp.fromMillis(Date.now() - 24 * 60 * 60 * 1000);
+  // Margem de 15 min para evitar falhas quando o relógio do celular está levemente atrasado.
+  const cutoff = Timestamp.fromMillis(Date.now() - (23 * 60 + 45) * 60 * 1000);
   const all = await traced(
     {
       kind: 'read',
@@ -481,26 +541,41 @@ function notificationData(profile, { recipientId, type, postId = '', commentId =
   };
 }
 
-function notify(id, profile, data) {
-  return traced(
-    {
+/** Envia sinal idempotente: se já foi enviado antes (re-faísca ou re-seguir), ignora silenciosamente sem erro. */
+async function notifyOnce(id, profile, data) {
+  const t0 = performance.now();
+  try {
+    await setDoc(doc(db, 'notifications', id), notificationData(profile, data));
+    logOp({
       kind: 'write',
-      op: OperationType.CREATE,
       label: 'Enviar sinal',
       path: `notifications/${id}`,
       detail: 'id fixo evita sinais repetidos',
-    },
-    () => setDoc(doc(db, 'notifications', id), notificationData(profile, data))
-  );
+      ms: Math.round(performance.now() - t0),
+      ok: true,
+    });
+  } catch (err) {
+    const msg = err?.message || '';
+    if (/permission|PERMISSION_DENIED/i.test(msg)) {
+      logOp({
+        kind: 'compute',
+        label: 'Sinal já enviado antes',
+        path: `notifications/${id}`,
+        detail: 'id determinístico evitou duplicar a notificação',
+        ms: Math.round(performance.now() - t0),
+        ok: true,
+      });
+    }
+  }
 }
 
 export function listenNotifications(uid, onData, onError) {
   logOp({ kind: 'listen', label: 'Ouvir meus sinais ao vivo', path: 'notifications', detail: 'onde destinatário == eu', ok: true });
   return onSnapshot(
-    query(collection(db, 'notifications'), where('recipientId', '==', uid), limit(60)),
+    query(collection(db, 'notifications'), where('recipientId', '==', uid), orderBy('createdAt', 'desc'), limit(60)),
     (snap) => {
       logOp({ kind: 'push', label: 'Sinais atualizados', path: 'notifications', detail: `${snap.docChanges().length} mudança(s)`, docs: snap.docChanges().length, ok: true });
-      onData(snapDocs(snap).sort(byNewest));
+      onData(snapDocs(snap));
     },
     (err) => {
       logOp({ kind: 'listen', label: 'Erro ao ouvir sinais', path: 'notifications', ok: false, error: err.message });
