@@ -1,0 +1,342 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   - /users/{uid}: uid (string, == uid, immutable), handle (string, ^[a-z0-9_.]{3,20}$, immutable),
+//     displayName (string, 1..40), photoURL (string, <= 500, http(s) or empty, immutable),
+//     bio (string, <= 160), createdAt (timestamp, immutable). No PII (no email/phone).
+//   - /handles/{handle}: uid (string, == request.auth.uid). Unique username reservation paired atomically with /users/{uid}.
+//   - /posts/{postId}: authorId (string, immutable), authorHandle/authorName/authorPhoto (denormalized from /users/{uid}, immutable),
+//     image (string, 20..700000, data:image/ prefix, immutable), caption (string, <= 2200, mutable by author),
+//     aura (string, ^#[0-9a-fA-F]{6}$, immutable), filter (enum, immutable), createdAt (timestamp, immutable).
+//   - /sparks/{sparkId} (ID: {postId}_{userId}): postId, userId, postAuthorId (strings <= 128), createdAt (timestamp).
+//   - /comments/{commentId}: postId (string <= 128), authorId/authorHandle/authorName/authorPhoto, text (string 1..500), createdAt (timestamp).
+//   - /follows/{followId} (ID: {followerId}_{followingId}): followerId, followingId (strings <= 128, distinct), createdAt (timestamp).
+//   - /ecos/{ecoId}: authorId/authorHandle/authorName/authorPhoto, image (string 20..700000, data:image/),
+//     text (string <= 120), aura (^#[0-9a-fA-F]{6}$), filter (enum), createdAt (timestamp).
+//   - /notifications/{notificationId}: recipientId, actorId, actorHandle, actorName, actorPhoto,
+//     type (spark|comment|follow), postId, commentId, preview (<= 140), read (bool), createdAt (timestamp).
+//
+// Access Matrix:
+//   - /users/{uid}: get/list: authenticated (PII-free profiles); create: owner with atomic /handles/{handle};
+//     update: owner -> [displayName, bio] only; delete: none.
+//   - /handles/{handle}: get: authenticated; list: none; create: authenticated (uid == auth.uid) with atomic /users/{uid};
+//     update/delete: none.
+//   - /posts/{postId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile);
+//     update: author -> [caption] only; delete: author.
+//   - /sparks/{sparkId}: get/list: authenticated; create: authenticated (ID == {postId}_{auth.uid}, target post exists);
+//     update: none; delete: spark owner (userId == auth.uid).
+//   - /comments/{commentId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile, post exists);
+//     update: none; delete: comment author OR target post author.
+//   - /follows/{followId}: get/list: authenticated; create: authenticated (ID == {auth.uid}_{followingId}, no self-follow, target exists);
+//     update: none; delete: follower (followerId == auth.uid).
+//   - /ecos/{ecoId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile);
+//     update: none; delete: eco author.
+//   - /notifications/{notificationId}: get/list: recipientId == auth.uid only (private);
+//     create: authenticated actor (actorId == auth.uid, recipientId != auth.uid, read == false, matches profile, proof of spark/comment/follow);
+//     update: recipientId -> [read] (true) only; delete: recipientId.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidHandle(h) {
+      return h is string && h.matches('^[a-z0-9_.]{3,20}$');
+    }
+
+    function isValidPhotoUrl(url) {
+      return url is string
+        && url.size() <= 500
+        && (url == '' || url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    function isValidImageDataUrl(img) {
+      return img is string
+        && img.size() >= 30
+        && img.size() <= 700000
+        && (img[0:23] == 'data:image/jpeg;base64,'
+          || img[0:22] == 'data:image/png;base64,'
+          || img[0:23] == 'data:image/webp;base64,');
+    }
+
+    function isValidAura(aura) {
+      return aura is string && aura.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidFilter(f) {
+      return f is string && f in ['original', 'brasa', 'neblina', 'mare', 'poente', 'grafite'];
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128;
+    }
+
+    function matchesOwnProfile(handle, name, photo) {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.handle == handle
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayName == name
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.photoURL == photo;
+    }
+
+    function isValidUser(data) {
+      return hasRequiredFields(data, ['uid', 'handle', 'displayName', 'photoURL', 'bio', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['uid', 'handle', 'displayName', 'photoURL', 'bio', 'createdAt'])
+        && isValidId(data.uid)
+        && isValidHandle(data.handle)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && isValidPhotoUrl(data.photoURL)
+        && data.bio is string && data.bio.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPost(data) {
+      return hasRequiredFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'caption', 'aura', 'filter', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'caption', 'aura', 'filter', 'createdAt'])
+        && isValidId(data.authorId)
+        && isValidHandle(data.authorHandle)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
+        && isValidPhotoUrl(data.authorPhoto)
+        && isValidImageDataUrl(data.image)
+        && data.caption is string && data.caption.size() <= 2200
+        && isValidAura(data.aura)
+        && isValidFilter(data.filter)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSpark(data) {
+      return hasRequiredFields(data, ['postId', 'userId', 'postAuthorId', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['postId', 'userId', 'postAuthorId', 'createdAt'])
+        && isValidId(data.postId)
+        && isValidId(data.userId)
+        && isValidId(data.postAuthorId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return hasRequiredFields(data, ['postId', 'authorId', 'authorHandle', 'authorName', 'authorPhoto', 'text', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['postId', 'authorId', 'authorHandle', 'authorName', 'authorPhoto', 'text', 'createdAt'])
+        && isValidId(data.postId)
+        && isValidId(data.authorId)
+        && isValidHandle(data.authorHandle)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
+        && isValidPhotoUrl(data.authorPhoto)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFollow(data) {
+      return hasRequiredFields(data, ['followerId', 'followingId', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['followerId', 'followingId', 'createdAt'])
+        && isValidId(data.followerId)
+        && isValidId(data.followingId)
+        && data.followerId != data.followingId
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEco(data) {
+      return hasRequiredFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'text', 'aura', 'filter', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'text', 'aura', 'filter', 'createdAt'])
+        && isValidId(data.authorId)
+        && isValidHandle(data.authorHandle)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
+        && isValidPhotoUrl(data.authorPhoto)
+        && isValidImageDataUrl(data.image)
+        && data.text is string && data.text.size() <= 120
+        && isValidAura(data.aura)
+        && isValidFilter(data.filter)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return hasRequiredFields(data, ['recipientId', 'actorId', 'actorHandle', 'actorName', 'actorPhoto', 'type', 'postId', 'commentId', 'preview', 'read', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['recipientId', 'actorId', 'actorHandle', 'actorName', 'actorPhoto', 'type', 'postId', 'commentId', 'preview', 'read', 'createdAt'])
+        && isValidId(data.recipientId)
+        && isValidId(data.actorId)
+        && data.recipientId != data.actorId
+        && isValidHandle(data.actorHandle)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 40
+        && isValidPhotoUrl(data.actorPhoto)
+        && data.type is string && data.type in ['spark', 'comment', 'follow']
+        && data.postId is string && data.postId.size() <= 128
+        && data.commentId is string && data.commentId.size() <= 128
+        && data.preview is string && data.preview.size() <= 140
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function hasValidNotificationProof(data, notificationId) {
+      return (data.type == 'spark'
+          && isValidId(data.postId)
+          && data.commentId == ''
+          && data.preview == ''
+          && notificationId == 'spark_' + data.postId + '_' + request.auth.uid
+          && exists(/databases/$(database)/documents/sparks/$(data.postId + '_' + request.auth.uid))
+          && exists(/databases/$(database)/documents/posts/$(data.postId))
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.authorId == data.recipientId)
+        || (data.type == 'follow'
+          && data.postId == ''
+          && data.commentId == ''
+          && data.preview == ''
+          && notificationId == 'follow_' + request.auth.uid + '_' + data.recipientId
+          && exists(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + data.recipientId)))
+        || (data.type == 'comment'
+          && isValidId(data.postId)
+          && isValidId(data.commentId)
+          && notificationId == 'comment_' + data.commentId
+          && existsAfter(/databases/$(database)/documents/comments/$(data.commentId))
+          && getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.authorId == request.auth.uid
+          && getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.postId == data.postId
+          && ((getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text.size() <= 140
+              && data.preview == getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text)
+            || (getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text.size() > 140
+              && data.preview == getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text[0:140]))
+          && exists(/databases/$(database)/documents/posts/$(data.postId))
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.authorId == data.recipientId);
+    }
+
+    match /users/{uid} {
+      allow get, list: if isAuthenticated();
+      allow create: if isOwner(uid)
+        && isValidUser(request.resource.data)
+        && request.resource.data.uid == uid
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/handles/$(request.resource.data.handle))
+        && getAfter(/databases/$(database)/documents/handles/$(request.resource.data.handle)).data.uid == uid;
+      allow update: if isOwner(uid)
+        && isValidUser(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'handle', 'photoURL', 'createdAt']);
+      allow delete: if false;
+    }
+
+    match /handles/{handle} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated()
+        && isValidHandle(handle)
+        && hasRequiredFields(request.resource.data, ['uid'])
+        && hasOnlyAllowedFields(request.resource.data, ['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.handle == handle;
+      allow update, delete: if false;
+    }
+
+    match /posts/{postId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && isValidPost(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto);
+      allow update: if isAuthenticated()
+        && resource.data.authorId == request.auth.uid
+        && isValidPost(request.resource.data)
+        && areImmutableFieldsUnchanged(['authorId', 'authorHandle', 'authorName', 'authorPhoto', 'image', 'aura', 'filter', 'createdAt']);
+      allow delete: if isAuthenticated()
+        && resource.data.authorId == request.auth.uid;
+    }
+
+    match /sparks/{sparkId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && isValidSpark(request.resource.data)
+        && request.resource.data.userId == request.auth.uid
+        && sparkId == request.resource.data.postId + '_' + request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.authorId == request.resource.data.postAuthorId;
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && resource.data.userId == request.auth.uid;
+    }
+
+    match /comments/{commentId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && isValidComment(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto)
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId));
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && (resource.data.authorId == request.auth.uid
+          || (exists(/databases/$(database)/documents/posts/$(resource.data.postId))
+            && get(/databases/$(database)/documents/posts/$(resource.data.postId)).data.authorId == request.auth.uid));
+    }
+
+    match /follows/{followId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && isValidFollow(request.resource.data)
+        && request.resource.data.followerId == request.auth.uid
+        && followId == request.auth.uid + '_' + request.resource.data.followingId
+        && request.resource.data.createdAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.followingId));
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && resource.data.followerId == request.auth.uid;
+    }
+
+    match /ecos/{ecoId} {
+      allow get: if isAuthenticated()
+        && (resource.data.authorId == request.auth.uid
+          || resource.data.createdAt > request.time - duration.value(24, 'h'));
+      allow list: if isAuthenticated()
+        && (resource.data.authorId == request.auth.uid
+          || resource.data.createdAt > request.time - duration.value(25, 'h'));
+      allow create: if isAuthenticated()
+        && isValidEco(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto);
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && resource.data.authorId == request.auth.uid;
+    }
+
+    match /notifications/{notificationId} {
+      allow get, list: if isAuthenticated()
+        && resource.data.recipientId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidNotification(request.resource.data)
+        && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.read == false
+        && request.resource.data.createdAt == request.time
+        && matchesOwnProfile(request.resource.data.actorHandle, request.resource.data.actorName, request.resource.data.actorPhoto)
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.recipientId))
+        && hasValidNotificationProof(request.resource.data, notificationId);
+      allow update: if isAuthenticated()
+        && resource.data.recipientId == request.auth.uid
+        && isValidNotification(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read == true;
+      allow delete: if isAuthenticated()
+        && resource.data.recipientId == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
