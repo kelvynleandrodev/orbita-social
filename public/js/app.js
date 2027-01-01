@@ -1,4 +1,4 @@
-// Órbita — aplicativo (rotas, telas, interações e armazenamento plugável).
+// Órbita — Rede Social por Grupos de Amigos (Abertos & Privados) + Mídia > 1 GB no Drive.
 import { auth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from './firebase.js';
 import * as data from './data.js';
 import {
@@ -44,20 +44,24 @@ import {
 } from './ui.js';
 import { onTrace, getEntries, stats } from './trace.js';
 
-// Firebase Auth autoriza "localhost", não "127.0.0.1".
 const standaloneUrl = new URL(window.location.href);
 const IN_FRAME = window.self !== window.top;
 const IN_WEBVIEW = /WhatsApp|FBAN|FBAV|Instagram|Line\/|MicroMessenger/i.test(navigator.userAgent || '');
 const GUIDE_URL = 'https://github.com/kelvynleandrodev/orbita-social/blob/main/ARQUITETURA.md';
-const LARGE_PHOTO_THRESHOLD = 20 * 1024 * 1024; // 20 MB → envia original para o Google Drive
+const LARGE_PHOTO_THRESHOLD = 20 * 1024 * 1024;
 
 const state = {
   user: null,
   profile: null,
-  following: new Set(),
+  groups: [],
+  groupsReady: false,
+  emailInvites: [],
   notifs: [],
+  feedFilter: 'all',
   unsubNotifs: null,
   unsubProfile: null,
+  unsubGroups: null,
+  unsubInvites: null,
   profileLoadError: false,
   session: Promise.resolve(null),
   sessionUid: undefined,
@@ -69,6 +73,10 @@ let cleanups = [];
 let signalsReadTimer = null;
 
 class Cancelled extends Error {}
+
+const groupMap = () => new Map(state.groups.map((g) => [g.id, g]));
+const pendingEmailInvites = () =>
+  state.emailInvites.filter((inv) => !state.groups.some((g) => g.id === inv.groupId));
 
 // ============================================================
 // Autenticação e sessão
@@ -130,7 +138,6 @@ async function requireProfile() {
   if (state.profileLoadError && auth.currentUser) {
     throw new Error('Não consegui carregar seu perfil por falta de conexão. Recarregue e tente novamente.');
   }
-  // Usuário cancelou o onboarding ou saiu durante o fluxo — não reabrir em loop.
   throw new Cancelled();
 }
 
@@ -156,7 +163,7 @@ function runOnboarding(user) {
       `<form class="onboard" id="onboard-form" novalidate>
         <div class="onboard__mark">${avatar({ photo: user.photoURL, name: user.displayName || '', seed: user.uid, size: 72 })}</div>
         <h2 class="onboard__title">Entre em órbita</h2>
-        <p class="onboard__lead">Escolha como seus amigos vão te encontrar. O apelido é único e não muda depois.</p>
+        <p class="onboard__lead">Escolha como seus amigos vão te encontrar nos grupos. O apelido é único e não muda depois.</p>
         <label class="field">
           <span class="field__label">Seu nome</span>
           <input class="input" id="onboard-name" maxlength="${data.LIMITS.name}" required value="${esc(initialName)}">
@@ -253,10 +260,63 @@ function runOnboarding(user) {
   });
 }
 
-function subscribeNotifications(uid) {
+function subscribeUserStreams(user) {
+  state.unsubProfile?.();
+  state.unsubGroups?.();
+  state.unsubInvites?.();
   state.unsubNotifs?.();
+
+  state.unsubProfile = data.listenProfile(
+    user.uid,
+    (fresh) => {
+      if (fresh && auth.currentUser?.uid === user.uid) {
+        state.profile = fresh;
+        renderChrome();
+      }
+    },
+    () => {}
+  );
+
+  let firstGroups = true;
+  state.unsubGroups = data.listenMyGroups(
+    user.uid,
+    (list) => {
+      const prevIds = state.groups.map((g) => g.id).join(',');
+      state.groups = list;
+      state.groupsReady = true;
+      if (state.feedFilter !== 'all' && !list.some((g) => g.id === state.feedFilter)) {
+        state.feedFilter = 'all';
+      }
+      renderChrome();
+      renderSide();
+      const [route] = currentPath();
+      const nextIds = list.map((g) => g.id).join(',');
+      if (firstGroups || prevIds !== nextIds) {
+        firstGroups = false;
+        if (!route || route === 'grupos') router();
+      } else if (route === 'grupos') {
+        router();
+      }
+    },
+    () => {
+      state.groupsReady = true;
+    }
+  );
+
+  if (user.email && user.emailVerified) {
+    state.unsubInvites = data.listenEmailInvites(
+      user.email,
+      (list) => {
+        state.emailInvites = list;
+        renderChrome();
+        if (currentPath()[0] === 'grupos') router();
+      },
+      () => {}
+    );
+  }
+
   state.unsubNotifs = data.listenNotifications(
-    uid,
+    user.uid,
     (list) => {
       state.notifs = list;
       renderChrome();
@@ -266,31 +326,21 @@ function subscribeNotifications(uid) {
   );
 }
 
-function subscribeOwnProfile(uid) {
-  state.unsubProfile?.();
-  state.unsubProfile = data.listenProfile(
-    uid,
-    (fresh) => {
-      if (fresh && auth.currentUser?.uid === uid) {
-        state.profile = fresh;
-        renderChrome();
-      }
-    },
-    () => {}
-  );
-}
-
 function initAuth() {
   onAuthStateChanged(auth, async (user) => {
     state.unsubNotifs?.();
-    state.unsubNotifs = null;
     state.unsubProfile?.();
-    state.unsubProfile = null;
+    state.unsubGroups?.();
+    state.unsubInvites?.();
+    state.unsubNotifs = state.unsubProfile = state.unsubGroups = state.unsubInvites = null;
     state.user = user;
     state.profile = null;
     state.profileLoadError = false;
-    state.following = new Set();
+    state.groups = [];
+    state.groupsReady = false;
+    state.emailInvites = [];
     state.notifs = [];
+    state.feedFilter = 'all';
 
     if (!user) {
       clearAccessToken();
@@ -312,11 +362,7 @@ function initAuth() {
         }
         if (profile && auth.currentUser?.uid === user.uid) {
           state.profile = profile;
-          try {
-            state.following = new Set(await data.getFollowingIds(user.uid));
-          } catch {}
-          subscribeOwnProfile(user.uid);
-          subscribeNotifications(user.uid);
+          subscribeUserStreams(user);
         }
         return profile;
       })();
@@ -352,7 +398,9 @@ function navItem(id, href, icon, label, extra = '') {
 
 function renderChrome() {
   const unread = state.notifs.filter((n) => !n.read).length;
-  const badge = unread ? `<b class="badge">${unread > 9 ? '9+' : unread}</b>` : '';
+  const sigBadge = unread ? `<b class="badge">${unread > 9 ? '9+' : unread}</b>` : '';
+  const invCount = pendingEmailInvites().length;
+  const grpBadge = invCount ? `<b class="badge">${invCount > 9 ? '9+' : invCount}</b>` : '';
   const me = state.profile;
   const profileHref = me ? `#/u/${me.handle}` : '#/entrar';
 
@@ -368,13 +416,14 @@ function renderChrome() {
       <span class="brand__mark"><i></i></span><span class="brand__word">órbita</span>
     </a>
     <nav class="nav" aria-label="Principal">
-      ${navItem('nav-feed', '#/', icons.orbit, 'Sua órbita')}
+      ${navItem('nav-feed', '#/', icons.orbit, 'Feed dos grupos')}
+      ${navItem('nav-groups', '#/grupos', icons.groups, 'Meus grupos', grpBadge)}
       ${navItem('nav-explore', '#/explorar', icons.explore, 'Explorar')}
-      ${navItem('nav-signals', '#/sinais', icons.signal, 'Sinais', badge)}
+      ${navItem('nav-signals', '#/sinais', icons.signal, 'Sinais', sigBadge)}
       ${navItem('nav-profile', profileHref, me ? avatar({ photo: me.photoURL, name: me.displayName, seed: me.uid, size: 24 }) : icons.user, 'Perfil')}
       <button class="nav__item" id="nav-backstage" data-backstage>${icons.backstage}<span>Bastidores</span></button>
     </nav>
-    <button class="btn btn--primary btn--create" id="rail-create" data-create>${icons.plus}<span>Criar</span></button>
+    <button class="btn btn--primary btn--create" id="rail-create" data-create>${icons.plus}<span>Publicar</span></button>
     <div class="rail__foot">
       ${
         me
@@ -392,11 +441,11 @@ function renderChrome() {
     </div>`;
 
   $('#dock').innerHTML = `
-    ${navItem('dock-feed', '#/', icons.orbit, 'Órbita')}
+    ${navItem('dock-feed', '#/', icons.orbit, 'Feed')}
+    ${navItem('dock-groups', '#/grupos', icons.groups, 'Grupos', grpBadge)}
+    <button class="dock__create" id="dock-create" data-create aria-label="Publicar">${icons.plus}</button>
     ${navItem('dock-explore', '#/explorar', icons.explore, 'Explorar')}
-    <button class="dock__create" id="dock-create" data-create aria-label="Criar">${icons.plus}</button>
-    ${navItem('dock-signals', '#/sinais', icons.signal, 'Sinais', badge)}
-    ${navItem('dock-profile', profileHref, me ? avatar({ photo: me.photoURL, name: me.displayName, seed: me.uid, size: 24 }) : icons.user, 'Perfil')}`;
+    ${navItem('dock-signals', '#/sinais', icons.signal, 'Sinais', sigBadge)}`;
 
   $('#rail-signin')?.addEventListener('click', () => signIn());
   $('#rail-signout')?.addEventListener('click', doSignOut);
@@ -408,75 +457,48 @@ function markActiveNav() {
   const [a, b] = currentPath();
   let key = '';
   if (!a) key = '#/';
+  else if (a === 'grupos' || a === 'g') key = '#/grupos';
   else if (a === 'explorar') key = '#/explorar';
   else if (a === 'sinais') key = '#/sinais';
   else if (a === 'u' && state.profile && b?.toLowerCase() === state.profile.handle) key = `#/u/${state.profile.handle}`;
   $$('[data-nav]').forEach((n) => n.classList.toggle('is-active', Boolean(key) && n.dataset.nav === key));
 }
 
-async function renderSide() {
+function renderSide() {
   const side = $('#side');
+  const groupsHtml = !state.user
+    ? `<p class="side-card__text">Entre com Google para criar seus grupos de amigos e ver todas as memórias em um só feed.</p>`
+    : state.groups.length
+    ? `<div class="side-groups">${state.groups
+        .slice(0, 8)
+        .map(
+          (g) => `<a class="side-group" href="#/g/${esc(g.id)}" style="--gcolor:${safeAura(g.color, '#d95d39')}">
+            <i class="g-dot"></i>
+            <span class="side-group__name">${esc(g.name)}</span>
+            <span class="side-group__vis" title="${g.visibility === 'open' ? 'Grupo aberto' : 'Grupo privado'}">${g.visibility === 'open' ? icons.globe : icons.lock}</span>
+          </a>`
+        )
+        .join('')}</div>
+       <button class="btn btn--soft btn--small btn--block" data-new-group style="margin-top:10px">${icons.plus}<span>Criar grupo</span></button>`
+    : `<p class="side-card__text">Você ainda não está em nenhum grupo. Crie o primeiro para chamar a galera!</p>
+       <button class="btn btn--primary btn--small btn--block" data-new-group>${icons.plus}<span>Criar grupo</span></button>`;
+
   side.innerHTML = `
-    <section class="side-card" id="side-people">
-      <h2 class="side-card__title">Gente nova por aqui</h2>
-      <div class="people-list" id="people-list"><div class="shimmer shimmer--line"></div><div class="shimmer shimmer--line"></div></div>
+    <section class="side-card" id="side-groups">
+      <div class="side-card__head">
+        <h2 class="side-card__title">Seus grupos</h2>
+        ${state.groups.length ? `<a class="link-btn" href="#/grupos">ver todos</a>` : ''}
+      </div>
+      ${groupsHtml}
     </section>
     <section class="side-card side-card--backstage">
       <h2 class="side-card__title">Bastidores</h2>
-      <p class="side-card__text">Cada toque vira leituras, escritas ou uploads em pedaços. Abra o painel e veja a rede funcionando por dentro.</p>
+      <p class="side-card__text">Cada toque vira consultas por grupo, escritas ou uploads em pedaços. Veja a arquitetura ao vivo.</p>
       <div class="mini-stats" id="mini-stats"></div>
       <button class="btn btn--ink btn--block" data-backstage id="side-backstage">Abrir bastidores</button>
     </section>
-    <p class="side-foot">Órbita · fotos & vídeos entre amigos · <a href="${GUIDE_URL}" target="_blank" rel="noopener">guia de arquitetura</a></p>`;
+    <p class="side-foot">Órbita · grupos de memórias · <a href="${GUIDE_URL}" target="_blank" rel="noopener">guia de arquitetura</a></p>`;
   renderMiniStats();
-  const box = $('#people-list');
-  if (!state.user) {
-    if (box) box.innerHTML = `<p class="side-card__text">Entre com Google para descobrir amigos e acompanhar a rede.</p>`;
-    return;
-  }
-  try {
-    const users = await data.listNewUsers(14);
-    const list = users.filter((u) => u.uid !== state.profile?.uid && !state.following.has(u.uid)).slice(0, 5);
-    if (!box) return;
-    box.innerHTML = list.length
-      ? list.map((u) => personRow(u)).join('')
-      : `<p class="side-card__text">Você já segue todo mundo que chegou. Convide mais amigos!</p>`;
-    bindFollowButtons(box);
-  } catch {
-    if (box) box.innerHTML = '';
-  }
-}
-
-function personRow(u) {
-  const following = state.following.has(u.uid);
-  return `<div class="person">
-    <a class="person__link" href="#/u/${esc(u.handle)}">${avatar({ photo: u.photoURL, name: u.displayName, seed: u.uid, size: 38 })}
-      <span class="person__names"><strong>${esc(u.displayName)}</strong><span>@${esc(u.handle)}</span></span></a>
-    <button class="btn btn--small ${following ? 'btn--ghost' : 'btn--soft'}" data-follow="${esc(u.uid)}" data-handle="${esc(u.handle)}">${following ? 'Seguindo' : 'Seguir'}</button>
-  </div>`;
-}
-
-function bindFollowButtons(root) {
-  $$('[data-follow]', root).forEach((btn) =>
-    btn.addEventListener('click', () =>
-      withProfile(async (me) => {
-        const uid = btn.dataset.follow;
-        if (uid === me.uid || btn.disabled) return;
-        const on = !state.following.has(uid);
-        btn.disabled = true;
-        try {
-          await data.setFollow(me, uid, on);
-          on ? state.following.add(uid) : state.following.delete(uid);
-          btn.textContent = on ? 'Seguindo' : 'Seguir';
-          btn.classList.toggle('btn--ghost', on);
-          btn.classList.toggle('btn--soft', !on);
-          if (on) toast(`Agora @${btn.dataset.handle} está na sua órbita.`);
-        } finally {
-          btn.disabled = false;
-        }
-      })
-    )
-  );
 }
 
 // ============================================================
@@ -511,8 +533,11 @@ async function router() {
   const stale = () => token !== renderToken;
   try {
     if (!a) await feedView(stale);
+    else if (a === 'grupos') await groupsView();
+    else if (a === 'g' && b) await groupDetailView(b, stale);
+    else if (a === 'convite' && b) await inviteView(b, stale);
     else if (a === 'explorar') await exploreView(stale);
-    else if (a === 'sinais') await signalsView(stale);
+    else if (a === 'sinais') await signalsView();
     else if (a === 'm' && b) await postView(b, stale);
     else if (a === 'u' && b) await profileView(b, stale);
     else if (a === 'entrar') {
@@ -539,7 +564,253 @@ function skeletonPosts(n = 2) {
 }
 
 // ============================================================
-// Tela: Sua órbita (feed)
+// Modais de Grupo: Criar, Editar e Convidar amigos
+// ============================================================
+
+function openGroupModal(existing = null) {
+  return new Promise((resolve) => {
+    withProfile(async (me) => {
+      let chosenColor = existing?.color || data.GROUP_COLORS[0].hex;
+      let visibility = existing?.visibility || 'private';
+      const { el, close } = openModal(
+        `<form class="dialog" id="group-form" novalidate>
+          <h2 class="dialog__title">${existing ? 'Editar grupo' : 'Novo grupo de amigos'}</h2>
+          <label class="field">
+            <span class="field__label">Nome do grupo</span>
+            <input class="input" id="g-name" maxlength="${data.LIMITS.groupName}" required placeholder="Ex.: Turma de 2012, Família, Viagem Floripa" value="${esc(existing?.name || '')}">
+          </label>
+          <label class="field">
+            <span class="field__label">Descrição <em>(opcional)</em></span>
+            <textarea class="input" id="g-desc" rows="2" maxlength="${data.LIMITS.groupDesc}" placeholder="Sobre o que são as memórias desse grupo?">${esc(existing?.description || '')}</textarea>
+          </label>
+          <div class="field">
+            <span class="field__label">Cor de destaque no feed</span>
+            <div class="swatches" role="radiogroup" aria-label="Cor do grupo">
+              ${data.GROUP_COLORS.map(
+                (c) => `<button type="button" class="swatch ${c.hex === chosenColor ? 'is-on' : ''}" data-color="${c.hex}" style="--sw:${c.hex}" title="${c.label}" aria-label="${c.label}" aria-checked="${c.hex === chosenColor}">${icons.check}</button>`
+              ).join('')}
+            </div>
+          </div>
+          ${
+            existing
+              ? `<p class="field__hint">Visibilidade: <strong>${existing.visibility === 'open' ? 'Grupo aberto' : 'Grupo privado'}</strong> (definida na criação para garantir a privacidade dos posts antigos).</p>`
+              : `<div class="field">
+                  <span class="field__label">Quem pode entrar?</span>
+                  <div class="vis-picker" role="radiogroup" aria-label="Visibilidade do grupo">
+                    <button type="button" class="vis-opt is-on" data-vis="private" aria-checked="true">
+                      ${icons.lock}
+                      <span><strong>Privado</strong><em>Só quem receber seu link ou convite por e-mail</em></span>
+                    </button>
+                    <button type="button" class="vis-opt" data-vis="open" aria-checked="false">
+                      ${icons.globe}
+                      <span><strong>Aberto</strong><em>Aparece no Explorar e qualquer pessoa pode entrar</em></span>
+                    </button>
+                  </div>
+                </div>`
+          }
+          <div class="dialog__actions">
+            <button type="button" class="btn btn--ghost" data-close>Cancelar</button>
+            <button type="submit" class="btn btn--primary" id="g-submit">${existing ? 'Salvar alterações' : 'Criar grupo'}</button>
+          </div>
+        </form>`,
+        { className: 'modal--small', onClose: () => resolve(null) }
+      );
+
+      $$('[data-color]', el).forEach((b) =>
+        b.addEventListener('click', () => {
+          chosenColor = b.dataset.color;
+          $$('[data-color]', el).forEach((x) => {
+            const on = x.dataset.color === chosenColor;
+            x.classList.toggle('is-on', on);
+            x.setAttribute('aria-checked', String(on));
+          });
+        })
+      );
+
+      $$('[data-vis]', el).forEach((b) =>
+        b.addEventListener('click', () => {
+          visibility = b.dataset.vis;
+          $$('[data-vis]', el).forEach((x) => {
+            const on = x.dataset.vis === visibility;
+            x.classList.toggle('is-on', on);
+            x.setAttribute('aria-checked', String(on));
+          });
+        })
+      );
+
+      let saving = false;
+      el.querySelector('#group-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (saving) return;
+        const name = el.querySelector('#g-name').value.trim();
+        const description = el.querySelector('#g-desc').value.trim();
+        if (!name) return toast('Dê um nome para o grupo.');
+        const btn = el.querySelector('#g-submit');
+        saving = true;
+        btn.disabled = true;
+        btn.textContent = existing ? 'Salvando…' : 'Criando…';
+        try {
+          if (existing) {
+            await data.updateGroup(existing, { name, description, color: chosenColor });
+            toast('Grupo atualizado.');
+            resolve({ ...existing, name, description, color: chosenColor });
+            close();
+            router();
+          } else {
+            const created = await data.createGroup(me, { name, description, color: chosenColor, visibility });
+            const newGroup = {
+              id: created.id,
+              inviteCode: created.inviteCode,
+              name,
+              description,
+              color: chosenColor,
+              visibility,
+              ownerId: me.uid,
+              memberIds: [me.uid],
+              invitedEmails: [],
+            };
+            toast(`Grupo "${name}" criado!`);
+            resolve(newGroup);
+            close();
+          }
+        } catch (err) {
+          toast(friendlyError(err));
+          saving = false;
+          btn.disabled = false;
+          btn.textContent = existing ? 'Salvar alterações' : 'Criar grupo';
+        }
+      });
+    });
+  });
+}
+
+function openInviteModal(group) {
+  const isOwner = state.profile?.uid === group.ownerId;
+  let currentCode = group.inviteCode;
+  const inviteUrl = () => `${location.origin}/#/convite/${currentCode}`;
+
+  const { el } = openModal(
+    `<div class="dialog invite-dialog">
+      <div class="invite-dialog__head">
+        <span class="g-pill" style="--gcolor:${safeAura(group.color, '#d95d39')}"><i class="g-dot"></i>${esc(group.name)}</span>
+        <button type="button" class="icon-btn" data-close aria-label="Fechar">${icons.close}</button>
+      </div>
+      <h2 class="dialog__title">Convidar amigos</h2>
+      <p class="dialog__body">Mande o link no WhatsApp — quem abrir entra direto no grupo${group.visibility === 'private' ? ' privado' : ''}.</p>
+      <div class="invite-link-box">
+        <input class="input" id="inv-url" readonly value="${esc(inviteUrl())}">
+        <button type="button" class="btn btn--primary btn--small" id="inv-copy">${icons.link}<span>Copiar</span></button>
+      </div>
+      <div class="invite-share-row">
+        <a class="btn btn--soft btn--small" id="inv-wa" target="_blank" rel="noopener noreferrer">Enviar no WhatsApp</a>
+        ${isOwner ? `<button type="button" class="link-btn" id="inv-rotate">Gerar novo link (invalidar anterior)</button>` : ''}
+      </div>
+      ${
+        isOwner
+          ? `<form class="invite-email-form" id="inv-email-form">
+              <label class="field">
+                <span class="field__label">Ou convidar direto pelo Gmail</span>
+                <div class="invite-link-box">
+                  <input class="input" id="inv-email" type="email" placeholder="amigo@gmail.com" autocomplete="off">
+                  <button type="submit" class="btn btn--ink btn--small" id="inv-email-btn">Convidar</button>
+                </div>
+              </label>
+              <div class="invited-list" id="invited-list"></div>
+            </form>`
+          : ''
+      }
+    </div>`,
+    { className: 'modal--small' }
+  );
+
+  const syncLinks = () => {
+    const url = inviteUrl();
+    el.querySelector('#inv-url').value = url;
+    const msg = encodeURIComponent(`Vem entrar no nosso grupo "${group.name}" na Órbita para compartilhar nossas memórias: ${url}`);
+    el.querySelector('#inv-wa').href = `https://wa.me/?text=${msg}`;
+  };
+  syncLinks();
+
+  el.querySelector('#inv-copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(inviteUrl());
+      toast('Link de convite copiado!');
+    } catch {
+      el.querySelector('#inv-url').select();
+      toast('Selecione e copie o link acima.');
+    }
+  });
+
+  el.querySelector('#inv-rotate')?.addEventListener('click', async () => {
+    const ok = await confirmDialog('Gerar um novo link de convite?', 'O link antigo deixará de funcionar imediatamente.', 'Gerar novo link');
+    if (!ok) return;
+    try {
+      currentCode = await data.rotateGroupInvite({ ...group, inviteCode: currentCode }, state.profile.uid);
+      group.inviteCode = currentCode;
+      syncLinks();
+      toast('Novo link gerado!');
+    } catch (err) {
+      toast(friendlyError(err));
+    }
+  });
+
+  let invitedList = [];
+  const renderInvitedEmails = () => {
+    const box = el.querySelector('#invited-list');
+    if (!box) return;
+    box.innerHTML = invitedList.length
+      ? `<span class="field__hint">Convites pendentes por e-mail:</span><div class="chips">${invitedList
+          .map(
+            (em) => `<span class="chip">${esc(em)}<button type="button" data-uninvite="${esc(em)}" aria-label="Remover convite">×</button></span>`
+          )
+          .join('')}</div>`
+      : '';
+    $$('[data-uninvite]', box).forEach((b) =>
+      b.addEventListener('click', async () => {
+        const em = b.dataset.uninvite;
+        try {
+          await data.revokeEmailInvite(group.id, em);
+          invitedList = invitedList.filter((x) => x !== em);
+          renderInvitedEmails();
+        } catch (err) {
+          toast(friendlyError(err));
+        }
+      })
+    );
+  };
+  if (isOwner && state.profile) {
+    data
+      .listGroupEmailInvites(state.profile.uid, group.id)
+      .then((rows) => {
+        invitedList = rows.map((r) => r.email);
+        renderInvitedEmails();
+      })
+      .catch(() => {});
+  }
+
+  el.querySelector('#inv-email-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = el.querySelector('#inv-email');
+    const em = input.value.trim().toLowerCase();
+    if (!data.EMAIL_RE.test(em)) return toast('Digite um e-mail válido.');
+    const btn = el.querySelector('#inv-email-btn');
+    btn.disabled = true;
+    try {
+      await data.inviteEmailToGroup(group, state.profile.uid, em);
+      invitedList = [...new Set([...invitedList, em])];
+      input.value = '';
+      renderInvitedEmails();
+      toast(`Convite enviado para ${em}!`);
+    } catch (err) {
+      toast(friendlyError(err));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// ============================================================
+// Tela: Feed Unificado dos Grupos (#/)
 // ============================================================
 
 async function feedView(stale) {
@@ -560,8 +831,8 @@ async function feedView(stale) {
     view.innerHTML = `
       <section class="hero">
         <div class="hero__art" aria-hidden="true"><span class="hero__sun"></span><span class="hero__ring hero__ring--a"><i></i></span><span class="hero__ring hero__ring--b"><i></i></span></div>
-        <h1 class="hero__title">Fotos que giram em torno de quem importa.</h1>
-        <p class="hero__lead">Reúna fotos antigas e vídeos com seus amigos, solte faíscas nos momentos e deixe ecos de 24h — enquanto acompanha nos Bastidores como tudo funciona por dentro.</p>
+        <h1 class="hero__title">Memórias organizadas por grupo de amigos.</h1>
+        <p class="hero__lead">Crie grupos abertos ou privados, convide sua galera pelo WhatsApp e veja as fotos e vídeos de todos os seus grupos em um único feed — sempre destacando de qual grupo é cada momento.</p>
         <div class="hero__actions">
           <button class="btn btn--google btn--lg" id="hero-signin">${icons.google}<span>Entrar com Google</span></button>
           <button class="btn btn--ghost btn--lg" data-backstage>Ver os bastidores</button>
@@ -570,62 +841,470 @@ async function feedView(stale) {
       </section>
       <section class="tour" aria-label="Como a Órbita funciona">
         <article class="tour-card">
-          <span class="tour-card__tag">01 · Feed</span>
-          <h2>Fan-out na leitura</h2>
-          <p>Sua órbita consulta primeiro quem você segue e monta a linha do tempo na hora, mesclando os momentos mais recentes no seu aparelho.</p>
+          <span class="tour-card__tag">01 · Grupos</span>
+          <h2>Abertos ou privados</h2>
+          <p>Crie um grupo para a turma da escola, outro para a família ou viagem. Grupos privados só aceitam quem tem o convite.</p>
         </article>
         <article class="tour-card">
-          <span class="tour-card__tag">02 · Mídia & Drive</span>
-          <h2>Fotos e vídeos > 1 GB</h2>
-          <p>Miniaturas leves deixam o feed instantâneo, enquanto vídeos e originais grandes sobem em pedaços de 8 MB direto para o Google Drive.</p>
+          <span class="tour-card__tag">02 · Feed unificado</span>
+          <h2>Tudo junto, bem identificado</h2>
+          <p>Veja todos os seus grupos em um só feed com destaque colorido no topo de cada post — ou filtre por um grupo com 1 toque.</p>
         </article>
         <article class="tour-card">
-          <span class="tour-card__tag">03 · Tempo real</span>
-          <h2>Conversas e sinais ao vivo</h2>
-          <p>Comentários e notificações usam conexões vivas: quando um amigo comenta uma foto antiga, aparece na hora sem recarregar.</p>
+          <span class="tour-card__tag">03 · Vídeos > 1 GB</span>
+          <h2>Drive + player no feed</h2>
+          <p>Vídeos longos e fotos originais sobem em pedaços de 8 MB para o Drive privado e tocam direto dentro dos cartões no feed.</p>
         </article>
       </section>`;
     $('#hero-signin').addEventListener('click', () => withProfile(() => {}));
     return;
   }
 
-  const first = me.displayName.split(' ')[0];
+  if (!state.groupsReady) {
+    view.innerHTML = `<header class="page-head"><h1 class="page-head__title">Feed dos grupos</h1></header><div class="feed">${skeletonPosts(2)}</div>`;
+    return;
+  }
+
+  const invites = pendingEmailInvites();
+  const activeGroup = state.feedFilter === 'all' ? null : state.groups.find((g) => g.id === state.feedFilter) || null;
+  const targetGroups = activeGroup ? [activeGroup] : state.groups;
+
   view.innerHTML = `
-    <header class="page-head">
-      <h1 class="page-head__title">Sua órbita</h1>
-      <p class="page-head__sub">Oi, ${esc(first)}. Aqui giram os momentos de quem você segue.</p>
+    <header class="page-head page-head--row">
+      <div>
+        <h1 class="page-head__title">Feed dos grupos</h1>
+        <p class="page-head__sub">${
+          activeGroup
+            ? `Filtrando pelo grupo ${esc(activeGroup.name)}.`
+            : `Memórias de todos os ${state.groups.length} grupo(s) em que você está.`
+        }</p>
+      </div>
+      <button class="btn btn--soft btn--small" data-new-group>${icons.plus}<span>Novo grupo</span></button>
     </header>
+    ${
+      invites.length
+        ? `<div class="invite-banner">
+            <span>Você tem <strong>${invites.length} convite(s)</strong> pendente(s) para grupos!</span>
+            <a class="btn btn--primary btn--small" href="#/grupos">Ver convites</a>
+          </div>`
+        : ''
+    }
+    ${
+      state.groups.length
+        ? `<div class="group-bar" role="tablist" aria-label="Filtrar feed por grupo">
+            <button type="button" role="tab" class="g-filter ${state.feedFilter === 'all' ? 'is-on' : ''}" data-filter="all" aria-selected="${state.feedFilter === 'all'}">
+              Todos os grupos <em>${state.groups.length}</em>
+            </button>
+            ${state.groups
+              .map(
+                (g) => `<button type="button" role="tab" class="g-filter ${state.feedFilter === g.id ? 'is-on' : ''}" data-filter="${esc(g.id)}" style="--gcolor:${safeAura(g.color, '#d95d39')}" aria-selected="${state.feedFilter === g.id}">
+                  <i class="g-dot"></i>${esc(g.name)}
+                </button>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
+    ${
+      activeGroup
+        ? `<div class="filter-jump" style="--gcolor:${safeAura(activeGroup.color, '#d95d39')}">
+            <span><i class="g-dot"></i><strong>${esc(activeGroup.name)}</strong> · ${activeGroup.visibility === 'open' ? 'Aberto' : 'Privado'}</span>
+            <div>
+              <button class="btn btn--soft btn--small" id="filter-post-here">${icons.plus}<span>Publicar aqui</span></button>
+              <a class="btn btn--ghost btn--small" href="#/g/${esc(activeGroup.id)}">Abrir grupo →</a>
+            </div>
+          </div>`
+        : ''
+    }
     <div id="ecos"></div>
-    <div class="feed" id="feed-list">${skeletonPosts(2)}</div>`;
-  renderEcos($('#ecos'), stale);
-  const ids = [me.uid, ...state.following];
-  const posts = await data.feedPosts(ids);
-  if (stale()) return;
-  if (!posts.length) {
+    <div class="feed" id="feed-list">${state.groups.length ? skeletonPosts(2) : ''}</div>`;
+
+  $$('[data-filter]', view).forEach((b) =>
+    b.addEventListener('click', () => {
+      state.feedFilter = b.dataset.filter;
+      feedView(stale);
+    })
+  );
+  $('#filter-post-here')?.addEventListener('click', () => openComposer('moment', activeGroup.id));
+
+  if (!state.groups.length) {
     $('#feed-list').innerHTML = emptyState(
-      'Sua órbita está vazia',
-      'Siga seus amigos no Explorar ou publique sua primeira foto antiga.',
-      '<div class="empty__actions"><a class="btn btn--soft" href="#/explorar">Explorar a rede</a><button class="btn btn--primary" data-create>Publicar</button></div>'
+      'Crie ou entre em um grupo de amigos',
+      'Na Órbita cada memória pertence a um grupo. Crie o primeiro grupo da sua galera ou descubra grupos abertos no Explorar.',
+      '<div class="empty__actions"><button class="btn btn--primary" data-new-group>Criar meu primeiro grupo</button><a class="btn btn--soft" href="#/explorar">Explorar grupos abertos</a></div>'
     );
     return;
   }
-  renderPostList($('#feed-list'), posts);
-}
 
-function renderPostList(container, posts, emptyText = 'Nada por aqui ainda.') {
+  renderEcos($('#ecos'), targetGroups, stale);
+  const posts = await data.feedGroupsPosts(targetGroups, 50);
+  if (stale()) return;
   if (!posts.length) {
-    container.innerHTML = emptyState('Silêncio no espaço', emptyText);
+    $('#feed-list').innerHTML = emptyState(
+      activeGroup ? `Nenhuma memória em ${activeGroup.name}` : 'Os seus grupos estão esperando a primeira memória',
+      'Publique uma foto antiga ou vídeo e convide seus amigos para participar.',
+      `<div class="empty__actions"><button class="btn btn--primary" id="empty-pub">Publicar agora</button>${
+        activeGroup ? `<button class="btn btn--soft" id="empty-inv">Convidar amigos</button>` : `<a class="btn btn--soft" href="#/grupos">Convidar amigos</a>`
+      }</div>`
+    );
+    $('#empty-pub')?.addEventListener('click', () => openComposer('moment', activeGroup?.id));
+    $('#empty-inv')?.addEventListener('click', () => activeGroup && openInviteModal(activeGroup));
     return;
   }
-  container.innerHTML = posts.map((p) => postCard(p)).join('');
-  posts.forEach((p) => {
-    const el = container.querySelector(`[data-post="${CSS.escape(p.id)}"]`);
-    if (el) hydratePost(el, p);
-  });
+  renderPostList($('#feed-list'), posts, { showGroup: true });
 }
 
 // ============================================================
-// Cartão de momento, Zoom Lightbox e Player de Vídeo (Drive)
+// Tela: Meus Grupos (#/grupos)
+// ============================================================
+
+async function groupsView() {
+  const view = $('#view');
+  if (!state.user) {
+    view.innerHTML = `
+      <header class="page-head">
+        <h1 class="page-head__title">Meus grupos</h1>
+        <p class="page-head__sub">Crie grupos privados ou abertos e convide seus amigos.</p>
+      </header>
+      ${emptyState('Entre para gerenciar seus grupos', 'Faça login com Google para criar grupos e aceitar convites.', `<button class="btn btn--google" id="grp-signin">${icons.google}<span>Entrar com Google</span></button>`)}`;
+    $('#grp-signin').addEventListener('click', () => withProfile(() => {}));
+    return;
+  }
+
+  const invites = pendingEmailInvites();
+  view.innerHTML = `
+    <header class="page-head page-head--row">
+      <div>
+        <h1 class="page-head__title">Meus grupos</h1>
+        <p class="page-head__sub">Você pode criar e participar de quantos grupos quiser.</p>
+      </div>
+      <button class="btn btn--primary btn--small" data-new-group>${icons.plus}<span>Criar grupo</span></button>
+    </header>
+    ${
+      invites.length
+        ? `<section class="invites-sec">
+            <h2 class="section-title">Convites para você</h2>
+            <div class="group-grid">${invites
+              .map(
+                (inv) => `<article class="g-card g-card--invite" style="--gcolor:${safeAura(inv.groupColor, '#d95d39')}">
+                  <div class="g-card__top">
+                    <span class="g-card__dot"></span>
+                    <div>
+                      <h3>${esc(inv.groupName)}</h3>
+                      <span class="g-card__meta">${inv.visibility === 'open' ? `${icons.globe} Aberto` : `${icons.lock} Privado`} · convite por e-mail</span>
+                    </div>
+                  </div>
+                  <div class="g-card__actions">
+                    <button class="btn btn--primary btn--small" data-accept-invite="${esc(inv.id)}">Aceitar convite</button>
+                  </div>
+                </article>`
+              )
+              .join('')}</div>
+          </section>`
+        : ''
+    }
+    <section>
+      <h2 class="section-title">Grupos que você faz parte (${state.groups.length})</h2>
+      ${
+        state.groups.length
+          ? `<div class="group-grid">${state.groups
+              .map((g) => {
+                const isOwner = state.profile?.uid === g.ownerId;
+                return `<article class="g-card" style="--gcolor:${safeAura(g.color, '#d95d39')}">
+                  <a class="g-card__body" href="#/g/${esc(g.id)}">
+                    <div class="g-card__top">
+                      <span class="g-card__dot"></span>
+                      <div>
+                        <h3>${esc(g.name)}</h3>
+                        <span class="g-card__meta">${g.visibility === 'open' ? `${icons.globe} Aberto` : `${icons.lock} Privado`} · ${(g.memberIds || []).length} membro(s)${isOwner ? ' · criador' : ''}</span>
+                      </div>
+                    </div>
+                    ${g.description ? `<p class="g-card__desc">${esc(g.description)}</p>` : ''}
+                  </a>
+                  <div class="g-card__actions">
+                    <a class="btn btn--soft btn--small" href="#/g/${esc(g.id)}">Abrir</a>
+                    <button class="btn btn--ghost btn--small" data-invite-gid="${esc(g.id)}">${icons.link}<span>Convidar</span></button>
+                  </div>
+                </article>`;
+              })
+              .join('')}</div>`
+          : emptyState(
+              'Nenhum grupo ainda',
+              'Crie um grupo para reunir as fotos antigas com seus amigos, ou descubra grupos abertos no Explorar.',
+              '<div class="empty__actions"><button class="btn btn--primary" data-new-group>Criar grupo</button><a class="btn btn--soft" href="#/explorar">Grupos abertos</a></div>'
+            )
+      }
+    </section>`;
+
+  $$('[data-accept-invite]', view).forEach((b) =>
+    b.addEventListener('click', () =>
+      withProfile(async (me) => {
+        const inv = invites.find((x) => x.id === b.dataset.acceptInvite);
+        if (!inv) return;
+        b.disabled = true;
+        try {
+          await data.acceptEmailInvite(me, inv);
+          toast(`Você entrou em "${inv.groupName}"!`);
+          location.hash = `#/g/${inv.groupId}`;
+        } finally {
+          b.disabled = false;
+        }
+      })
+    )
+  );
+
+  $$('[data-invite-gid]', view).forEach((b) =>
+    b.addEventListener('click', () => {
+      const g = state.groups.find((x) => x.id === b.dataset.inviteGid);
+      if (g) openInviteModal(g);
+    })
+  );
+}
+
+// ============================================================
+// Tela: Página do Grupo (#/g/{groupId})
+// ============================================================
+
+async function groupDetailView(groupId, stale) {
+  const view = $('#view');
+  if (!state.user) {
+    view.innerHTML = emptyState('Entre para abrir este grupo', 'Faça login com Google para ver as memórias e membros do grupo.', `<button class="btn btn--google" id="gd-signin">${icons.google}<span>Entrar com Google</span></button>`);
+    $('#gd-signin').addEventListener('click', () => withProfile(() => {}));
+    return;
+  }
+  view.innerHTML = `<button class="back" id="back-btn">${icons.back}<span>Voltar</span></button><div class="feed">${skeletonPosts(1)}</div>`;
+  $('#back-btn').addEventListener('click', () => (history.length > 1 ? history.back() : (location.hash = '#/grupos')));
+
+  let g = null;
+  try {
+    g = await data.getGroup(groupId);
+  } catch (err) {
+    if (stale()) return;
+    view.innerHTML = emptyState(
+      'Grupo privado',
+      'Este grupo é privado e só pode ser acessado por membros ou por quem recebeu um link de convite.',
+      '<a class="btn btn--soft" href="#/grupos">Ir para meus grupos</a>'
+    );
+    return;
+  }
+  if (stale()) return;
+  if (!g) {
+    view.innerHTML = emptyState('Grupo não encontrado', 'Ele pode ter sido apagado pelo criador.', '<a class="btn btn--soft" href="#/grupos">Meus grupos</a>');
+    return;
+  }
+
+  const me = state.profile;
+  const isMember = Boolean(me && (g.memberIds || []).includes(me.uid));
+  const isOwner = Boolean(me && g.ownerId === me.uid);
+  const canJoinDirect = !isMember && g.visibility === 'open';
+
+  const [posts, members] = await Promise.all([
+    data.groupPosts(g.id, 60, g.name).catch(() => []),
+    data.getProfilesByIds(g.memberIds || []),
+  ]);
+  if (stale()) return;
+
+  view.innerHTML = `
+    <button class="back" id="back-btn">${icons.back}<span>Voltar</span></button>
+    <section class="group-hero" style="--gcolor:${safeAura(g.color, '#d95d39')}">
+      <div class="group-hero__top">
+        <span class="g-vis-tag">${g.visibility === 'open' ? `${icons.globe} Grupo aberto` : `${icons.lock} Grupo privado`}</span>
+        ${isOwner ? `<button class="icon-btn" id="g-menu" aria-label="Configurações do grupo">${icons.more}</button>` : ''}
+      </div>
+      <h1 class="group-hero__title"><i class="g-dot"></i>${esc(g.name)}</h1>
+      ${g.description ? `<p class="group-hero__desc">${esc(g.description)}</p>` : ''}
+      <div class="group-members">
+        <div class="member-stack">${members
+          .slice(0, 8)
+          .map(
+            (m) => `<a href="#/u/${esc(m.handle)}" title="${esc(m.displayName)} (@${esc(m.handle)})">${avatar({ photo: m.photoURL, name: m.displayName, seed: m.uid, size: 32 })}</a>`
+          )
+          .join('')}</div>
+        <button type="button" class="link-btn" id="show-members">${(g.memberIds || []).length} membro(s) · ${posts.length} memória(s)</button>
+      </div>
+      <div class="group-hero__actions">
+        ${
+          isMember
+            ? `<button class="btn btn--primary" id="g-post">${icons.plus}<span>Publicar neste grupo</span></button>
+               <button class="btn btn--soft" id="g-invite">${icons.link}<span>Convidar amigos</span></button>
+               ${!isOwner ? `<button class="btn btn--ghost btn--small" id="g-leave">Sair do grupo</button>` : ''}`
+            : canJoinDirect
+            ? `<button class="btn btn--primary" id="g-join">${icons.plus}<span>Entrar neste grupo</span></button>`
+            : ''
+        }
+      </div>
+    </section>
+    <div id="ecos"></div>
+    <div class="feed" id="group-feed"></div>`;
+
+  $('#back-btn').addEventListener('click', () => (history.length > 1 ? history.back() : (location.hash = '#/grupos')));
+  $('#g-post')?.addEventListener('click', () => openComposer('moment', g.id));
+  $('#g-invite')?.addEventListener('click', () => openInviteModal(g));
+
+  $('#g-join')?.addEventListener('click', () =>
+    withProfile(async (profile) => {
+      const btn = $('#g-join');
+      btn.disabled = true;
+      try {
+        await data.joinGroupDirect(profile, g);
+        toast(`Você entrou em "${g.name}"!`);
+        router();
+      } finally {
+        btn.disabled = false;
+      }
+    })
+  );
+
+  $('#g-leave')?.addEventListener('click', async () => {
+    const ok = await confirmDialog(`Sair de "${g.name}"?`, 'Você deixará de ver os momentos deste grupo no seu feed.', 'Sair do grupo');
+    if (!ok) return;
+    try {
+      await data.leaveGroup(me.uid, g.id);
+      toast(`Você saiu de "${g.name}".`);
+      location.hash = '#/grupos';
+    } catch (err) {
+      toast(friendlyError(err));
+    }
+  });
+
+  $('#show-members')?.addEventListener('click', () => {
+    const { el, close } = openModal(
+      `<div class="dialog">
+        <div class="invite-dialog__head">
+          <h2 class="dialog__title">Membros de ${esc(g.name)}</h2>
+          <button type="button" class="icon-btn" data-close aria-label="Fechar">${icons.close}</button>
+        </div>
+        <div class="people-list">${members
+          .map(
+            (m) => `<div class="person">
+              <a class="person__link" href="#/u/${esc(m.handle)}" data-close-m>${avatar({ photo: m.photoURL, name: m.displayName, seed: m.uid, size: 38 })}
+                <span class="person__names"><strong>${esc(m.displayName)}${m.uid === g.ownerId ? ' · criador' : ''}</strong><span>@${esc(m.handle)}</span></span></a>
+              ${isOwner && m.uid !== g.ownerId ? `<button class="btn btn--ghost btn--small" data-kick="${esc(m.uid)}" data-name="${esc(m.displayName)}">Remover</button>` : ''}
+            </div>`
+          )
+          .join('')}</div>
+      </div>`,
+      { className: 'modal--small' }
+    );
+    $$('[data-close-m]', el).forEach((a) => a.addEventListener('click', close));
+    $$('[data-kick]', el).forEach((b) =>
+      b.addEventListener('click', async () => {
+        const ok = await confirmDialog(`Remover ${b.dataset.name} do grupo?`, 'Essa pessoa perderá acesso ao grupo.', 'Remover');
+        if (!ok) return;
+        try {
+          await data.removeMember(g.id, b.dataset.kick);
+          toast(`${b.dataset.name} foi removido(a).`);
+          close();
+          router();
+        } catch (err) {
+          toast(friendlyError(err));
+        }
+      })
+    );
+  });
+
+  $('#g-menu')?.addEventListener('click', () => {
+    const { el: panel, close } = openModal(
+      `<div class="sheet">
+        <button class="sheet__item" id="gm-edit">${icons.edit}<span>Editar nome, cor e descrição</span></button>
+        <button class="sheet__item" id="gm-inv">${icons.link}<span>Gerenciar convites</span></button>
+        <button class="sheet__item sheet__item--danger" id="gm-del">${icons.trash}<span>Apagar grupo</span></button>
+        <button class="sheet__item sheet__item--muted" data-close>Cancelar</button>
+      </div>`,
+      { className: 'modal--sheet' }
+    );
+    panel.querySelector('#gm-edit').addEventListener('click', () => (close(), openGroupModal(g)));
+    panel.querySelector('#gm-inv').addEventListener('click', () => (close(), openInviteModal(g)));
+    panel.querySelector('#gm-del').addEventListener('click', async () => {
+      close();
+      const ok = await confirmDialog(`Apagar o grupo "${g.name}"?`, 'Os membros não poderão mais acessar este grupo nem o link de convite.', 'Apagar grupo');
+      if (!ok) return;
+      try {
+        await data.deleteGroup(g);
+        toast('Grupo apagado.');
+        location.hash = '#/grupos';
+      } catch (err) {
+        toast(friendlyError(err));
+      }
+    });
+  });
+
+  if (isMember) renderEcos($('#ecos'), [g], stale);
+  if (!posts.length) {
+    $('#group-feed').innerHTML = emptyState(
+      'Nenhuma memória neste grupo ainda',
+      isMember ? 'Publique a primeira foto antiga ou vídeo da galera!' : 'Este grupo aberto ainda não tem publicações.',
+      isMember ? '<button class="btn btn--primary" id="gf-pub">Publicar agora</button>' : ''
+    );
+    $('#gf-pub')?.addEventListener('click', () => openComposer('moment', g.id));
+    return;
+  }
+  renderPostList($('#group-feed'), posts, { showGroup: false });
+}
+
+// ============================================================
+// Tela: Aceitar Convite por Link (#/convite/{code})
+// ============================================================
+
+async function inviteView(code, stale) {
+  const view = $('#view');
+  const clean = (code || '').trim().toLowerCase();
+  if (!data.INVITE_CODE_RE.test(clean)) {
+    view.innerHTML = emptyState('Link de convite inválido', 'Confira se o endereço foi copiado completo.', '<a class="btn btn--soft" href="#/">Ir ao início</a>');
+    return;
+  }
+  if (!state.user) {
+    view.innerHTML = emptyState(
+      'Você recebeu um convite para um grupo na Órbita!',
+      'Entre com sua conta Google para ver o grupo e participar.',
+      `<button class="btn btn--google btn--lg" id="inv-signin">${icons.google}<span>Entrar com Google</span></button>`
+    );
+    $('#inv-signin').addEventListener('click', () => withProfile(() => {}));
+    return;
+  }
+  view.innerHTML = `<div class="feed">${skeletonPosts(1)}</div>`;
+  const invite = await data.getGroupInvite(clean);
+  if (stale()) return;
+  if (!invite || !invite.active) {
+    view.innerHTML = emptyState(
+      'Este convite expirou ou não existe',
+      'Peça um novo link de convite para o criador do grupo.',
+      '<a class="btn btn--soft" href="#/grupos">Meus grupos</a>'
+    );
+    return;
+  }
+  if (state.groups.some((g) => g.id === invite.groupId)) {
+    location.hash = `#/g/${invite.groupId}`;
+    return;
+  }
+
+  view.innerHTML = `<section class="invite-landing" style="--gcolor:${safeAura(invite.groupColor, '#d95d39')}">
+    <span class="g-vis-tag">${invite.visibility === 'open' ? `${icons.globe} Grupo aberto` : `${icons.lock} Grupo privado`}</span>
+    <h1>Você foi convidado para<br><strong>${esc(invite.groupName)}</strong></h1>
+    <p>Ao entrar, você poderá ver as memórias do grupo no seu feed unificado e publicar suas fotos e vídeos também.</p>
+    <button class="btn btn--primary btn--lg" id="accept-link-btn">Entrar no grupo</button>
+  </section>`;
+
+  $('#accept-link-btn').addEventListener('click', () =>
+    withProfile(async (me) => {
+      const btn = $('#accept-link-btn');
+      btn.disabled = true;
+      btn.textContent = 'Entrando…';
+      try {
+        await data.joinGroupWithInvite(me, invite);
+        toast(`Bem-vindo(a) ao grupo "${invite.groupName}"!`);
+        location.hash = `#/g/${invite.groupId}`;
+      } catch (err) {
+        toast(friendlyError(err));
+        btn.disabled = false;
+        btn.textContent = 'Entrar no grupo';
+      }
+    })
+  );
+}
+
+// ============================================================
+// Cartão de momento, Destaque de Grupo, Zoom e Player Inline
 // ============================================================
 
 function richText(t = '') {
@@ -671,9 +1350,25 @@ function openVideoPlayer(p) {
   );
 }
 
-function postCard(p, { big = false } = {}) {
+function renderPostList(container, posts, { showGroup = true } = {}) {
+  if (!posts.length) {
+    container.innerHTML = emptyState('Silêncio no espaço', 'Nada por aqui ainda.');
+    return;
+  }
+  container.innerHTML = posts.map((p) => postCard(p, { showGroup })).join('');
+  posts.forEach((p) => {
+    const el = container.querySelector(`[data-post="${CSS.escape(p.id)}"]`);
+    if (el) hydratePost(el, p);
+  });
+}
+
+function postCard(p, { big = false, showGroup = true } = {}) {
   const own = state.profile?.uid === p.authorId;
-  const aura = safeAura(p.aura);
+  const liveGroup = groupMap().get(p.groupId);
+  const gName = liveGroup?.name || p.groupName || 'Grupo';
+  const gColor = safeAura(liveGroup?.color || p.groupColor, '#d95d39');
+  const gVis = liveGroup?.visibility || p.groupVisibility || 'private';
+  const aura = safeAura(p.aura, gColor);
   const isVideo = p.mediaType === 'video';
   const isDrive = p.mediaProvider === 'gdrive' && p.mediaRef;
   const urls = resolveMediaUrls(p);
@@ -682,7 +1377,19 @@ function postCard(p, { big = false } = {}) {
   if (isVideo) badgeParts.push(`${icons.video}<span>${p.mediaDuration ? formatDuration(p.mediaDuration) : 'Vídeo'}</span>`);
   if (isDrive && p.mediaSize) badgeParts.push(`<span>${formatBytes(p.mediaSize)}</span>`);
 
-  return `<article class="post ${big ? 'post--big' : ''}" data-post="${esc(p.id)}" style="--aura:${aura}">
+  return `<article class="post ${big ? 'post--big' : ''}" data-post="${esc(p.id)}" style="--aura:${aura};--gcolor:${gColor}">
+    ${
+      showGroup && p.groupId
+        ? `<a class="post__group" href="#/g/${esc(p.groupId)}">
+            <span class="post__group-left">
+              <i class="g-dot"></i>
+              <strong>${esc(gName)}</strong>
+              <span class="post__group-vis">${gVis === 'open' ? `${icons.globe} Aberto` : `${icons.lock} Privado`}</span>
+            </span>
+            <span class="post__group-go">Ver grupo →</span>
+          </a>`
+        : ''
+    }
     <header class="post__head">
       <a class="post__author" href="#/u/${esc(p.authorHandle)}">
         ${avatar({ photo: p.authorPhoto, name: p.authorName, seed: p.authorId, size: 40 })}
@@ -702,7 +1409,7 @@ function postCard(p, { big = false } = {}) {
         <button class="act act--spark" data-act="spark" aria-pressed="false" aria-label="Soltar faísca">${icons.spark}<span class="act__n" data-n="spark"></span></button>
         <a class="act" href="#/m/${esc(p.id)}" aria-label="Comentários">${icons.comment}<span class="act__n" data-n="comments"></span></a>
         <button class="act" data-act="share" aria-label="Copiar link">${icons.share}</button>
-        ${isDrive && urls.originalUrl ? `<a class="act act--drive" href="${esc(urls.originalUrl)}" target="_blank" rel="noopener noreferrer" title="Abrir arquivo original no Google Drive">${icons.cloud}<span>Original</span></a>` : ''}
+        ${isDrive && urls.originalUrl ? `<a class="act act--drive" href="${esc(urls.originalUrl)}" target="_blank" rel="noopener noreferrer" title="Abrir original no Google Drive">${icons.cloud}<span>Original</span></a>` : ''}
         <span class="post__aura" title="A aura é a cor extraída da mídia"><i></i>aura</span>
       </div>
       <p class="post__caption" ${p.caption ? '' : 'hidden'}><a class="post__caption-author" href="#/u/${esc(p.authorHandle)}">${esc(p.authorHandle)}</a> <span data-caption>${p.caption ? richText(p.caption) : ''}</span></p>
@@ -723,8 +1430,8 @@ async function hydratePost(el, p, { skipCommentCount = false } = {}) {
   };
 
   Promise.all([
-    data.countSparks(p.id).catch(() => 0),
-    skipCommentCount ? Promise.resolve(null) : data.countComments(p.id).catch(() => 0),
+    data.countSparks(p).catch(() => 0),
+    skipCommentCount ? Promise.resolve(null) : data.countComments(p).catch(() => 0),
     state.profile ? data.hasSparked(p.id, state.profile.uid).catch(() => false) : false,
   ]).then(([s, c, mine]) => {
     if (!local.dirty) {
@@ -737,6 +1444,7 @@ async function hydratePost(el, p, { skipCommentCount = false } = {}) {
 
   const burst = () => {
     const b = el.querySelector('.burst');
+    if (!b) return;
     b.classList.remove('is-on');
     void b.offsetWidth;
     b.classList.add('is-on');
@@ -785,10 +1493,9 @@ async function hydratePost(el, p, { skipCommentCount = false } = {}) {
     </div>`;
   });
 
-  // Toque duplo na foto = faísca
   let lastTap = 0;
   el.querySelector('[data-act="media"]').addEventListener('click', (e) => {
-    if (e.target.closest('button, a')) return;
+    if (e.target.closest('button, a, iframe')) return;
     const now = Date.now();
     if (now - lastTap < 320) {
       lastTap = 0;
@@ -854,14 +1561,14 @@ function openPostMenu(el, p) {
   });
   panel.querySelector('#menu-delete').addEventListener('click', async () => {
     close();
-    const ok = await confirmDialog('Apagar este momento?', 'Ele some do seu perfil e do feed de quem te segue. Os comentários também serão removidos.', 'Apagar');
+    const ok = await confirmDialog('Apagar este momento?', 'Ele some do grupo e do feed de todos os membros. Os comentários também serão removidos.', 'Apagar');
     if (!ok) return;
     try {
-      await data.deletePost(p.id);
+      await data.deletePost(p);
       if (p.mediaProvider === 'gdrive' && p.mediaRef && isDriveConfigured()) {
         const trashToo = await confirmDialog(
           'Mover arquivo original para a lixeira do Google Drive?',
-          'O momento já foi removido da Órbita. Você também quer enviar o arquivo original do seu Google Drive para a lixeira?',
+          'O momento já foi removido da Órbita. Você também quer enviar o arquivo original do Google Drive para a lixeira?',
           'Mover para lixeira',
           {
             danger: true,
@@ -873,7 +1580,7 @@ function openPostMenu(el, p) {
         }
       }
       toast('Momento apagado.');
-      if (currentPath()[0] === 'm') location.hash = `#/u/${p.authorHandle}`;
+      if (currentPath()[0] === 'm') location.hash = p.groupId ? `#/g/${p.groupId}` : '#/';
       else {
         el.classList.add('is-leaving');
         setTimeout(() => el.remove(), 300);
@@ -885,49 +1592,40 @@ function openPostMenu(el, p) {
 }
 
 // ============================================================
-// Ecos (somem em 24h)
+// Ecos (somem em 24h, por grupo)
 // ============================================================
 
-async function renderEcos(container, stale) {
+async function renderEcos(container, groups, stale) {
   const me = state.profile;
-  container.innerHTML = `<div class="ecos" aria-label="Ecos das últimas 24 horas"><div class="ecos__track">${Array.from({ length: 5 }, () => '<span class="eco eco--ghost"><span class="eco__ring"></span><span class="shimmer shimmer--tiny"></span></span>').join('')}</div></div>`;
-  let ecos = [];
-  try {
-    const ids = me && state.following.size ? [me.uid, ...state.following] : null;
-    ecos = await data.recentEcos(ids);
-  } catch (err) {
-    if (/permission/i.test(err?.message || '')) {
-      toast('Verifique se a data e hora do seu aparelho estão corretas para ver os ecos.');
-    }
+  if (!groups?.length) {
+    container.innerHTML = '';
+    return;
   }
+  container.innerHTML = `<div class="ecos" aria-label="Ecos das últimas 24 horas"><div class="ecos__track">${Array.from({ length: 4 }, () => '<span class="eco eco--ghost"><span class="eco__ring"></span><span class="shimmer shimmer--tiny"></span></span>').join('')}</div></div>`;
+  const ecos = await data.recentGroupsEcos(groups).catch(() => []);
   if (stale()) return;
+
   const groupsMap = new Map();
   ecos
     .sort((a, b) => (a.createdAt?.toMillis?.() || 0) - (b.createdAt?.toMillis?.() || 0))
     .forEach((e) => {
-      if (!groupsMap.has(e.authorId)) groupsMap.set(e.authorId, []);
-      groupsMap.get(e.authorId).push(e);
+      const key = `${e.groupId}_${e.authorId}`;
+      if (!groupsMap.has(key)) groupsMap.set(key, []);
+      groupsMap.get(key).push(e);
     });
-  let groups = [...groupsMap.values()].sort(
+  const ecoGroups = [...groupsMap.values()].sort(
     (a, b) => (b.at(-1).createdAt?.toMillis?.() || 0) - (a.at(-1).createdAt?.toMillis?.() || 0)
   );
-  const mineIdx = me ? groups.findIndex((g) => g[0].authorId === me.uid) : -1;
-  let mine = null;
-  if (mineIdx >= 0) mine = groups.splice(mineIdx, 1)[0];
-  if (mine) groups.unshift(mine);
 
-  if (!me && !groups.length) {
-    container.innerHTML = '';
-    return;
-  }
-
-  const bubbles = groups
+  const defaultGid = groups.length === 1 ? groups[0].id : undefined;
+  const bubbles = ecoGroups
     .map((g, i) => {
       const e = g.at(-1);
       const own = me && e.authorId === me.uid;
-      return `<button class="eco" data-group="${i}" style="--aura:${safeAura(e.aura)}" aria-label="Ver ecos de ${esc(e.authorName)}">
+      return `<button class="eco" data-group="${i}" style="--aura:${safeAura(e.groupColor || e.aura)}" aria-label="Ver ecos de ${esc(e.authorName)} em ${esc(e.groupName)}">
         <span class="eco__ring">${avatar({ photo: e.authorPhoto, name: e.authorName, seed: e.authorId, size: 58 })}</span>
         <span class="eco__name">${own ? 'Seu eco' : esc(e.authorHandle)}</span>
+        <span class="eco__grp">${esc(e.groupName)}</span>
       </button>`;
     })
     .join('');
@@ -937,10 +1635,10 @@ async function renderEcos(container, stale) {
         <span class="eco__name">Novo eco</span></button>`
     : '';
   container.innerHTML = `<div class="ecos" aria-label="Ecos das últimas 24 horas"><div class="ecos__track">${add}${bubbles}${
-    !groups.length ? '<p class="ecos__hint">Ecos são fotos que somem em 24h. Solte o primeiro!</p>' : ''
+    !ecoGroups.length ? '<p class="ecos__hint">Ecos são fotos rápidas (24h) para o grupo. Solte o primeiro!</p>' : ''
   }</div></div>`;
-  $('#eco-add', container)?.addEventListener('click', () => openComposer('eco'));
-  $$('[data-group]', container).forEach((b) => b.addEventListener('click', () => openEcoViewer(groups, Number(b.dataset.group))));
+  $('#eco-add', container)?.addEventListener('click', () => openComposer('eco', defaultGid));
+  $$('[data-group]', container).forEach((b) => b.addEventListener('click', () => openEcoViewer(ecoGroups, Number(b.dataset.group))));
 }
 
 function openEcoViewer(groups, startGroup) {
@@ -982,8 +1680,8 @@ function openEcoViewer(groups, startGroup) {
     stage.innerHTML = `
       <div class="eco-viewer__bars">${group.map((_, k) => `<span class="${k < i ? 'is-done' : k === i ? 'is-active' : ''}"><i></i></span>`).join('')}</div>
       <header class="eco-viewer__head">
-        <a href="#/u/${esc(e.authorHandle)}" class="eco-viewer__who" data-leave>${avatar({ photo: e.authorPhoto, name: e.authorName, seed: e.authorId, size: 34 })}
-          <strong>${esc(e.authorName)}</strong><span>${timeAgo(e.createdAt)}</span></a>
+        <a href="#/g/${esc(e.groupId)}" class="eco-viewer__who" data-leave>${avatar({ photo: e.authorPhoto, name: e.authorName, seed: e.authorId, size: 34 })}
+          <span><strong>${esc(e.authorName)}</strong><br><small>${esc(e.groupName)} · ${timeAgo(e.createdAt)}</small></span></a>
         ${own ? `<button class="icon-btn icon-btn--light" id="eco-delete" aria-label="Apagar eco">${icons.trash}</button>` : ''}
         <button class="icon-btn icon-btn--light" data-close-eco aria-label="Fechar">${icons.close}</button>
       </header>
@@ -1003,7 +1701,7 @@ function openEcoViewer(groups, startGroup) {
     });
     stage.querySelector('#eco-delete')?.addEventListener('click', async () => {
       clearTimeout(timer);
-      const ok = await confirmDialog('Apagar este eco?', 'Ele deixará de aparecer para seus amigos agora mesmo.', 'Apagar');
+      const ok = await confirmDialog('Apagar este eco?', 'Ele deixará de aparecer no grupo agora mesmo.', 'Apagar');
       if (!ok) {
         timer = setTimeout(next, DURATION);
         return;
@@ -1024,14 +1722,26 @@ function openEcoViewer(groups, startGroup) {
 }
 
 // ============================================================
-// Criar: momento (foto ou vídeo > 1 GB) ou eco
+// Criar: momento (foto ou vídeo > 1 GB) ou eco — escolhendo o Grupo!
 // ============================================================
 
-function openComposer(initialMode = 'moment') {
+function openComposer(initialMode = 'moment', preselectedGroupId = null) {
   withProfile(async (me) => {
+    if (!state.groups.length) {
+      toast('Crie um grupo primeiro para publicar suas memórias!');
+      const created = await openGroupModal();
+      if (!created) return;
+      if (!state.groups.some((g) => g.id === created.id)) state.groups.unshift(created);
+      preselectedGroupId = created.id;
+    }
+
     let mode = initialMode;
+    let selectedGroupId =
+      (preselectedGroupId && state.groups.some((g) => g.id === preselectedGroupId) ? preselectedGroupId : null) ||
+      (state.feedFilter !== 'all' && state.groups.some((g) => g.id === state.feedFilter) ? state.feedFilter : null) ||
+      state.groups[0].id;
     let file = null;
-    let mediaKind = null; // 'image' | 'video'
+    let mediaKind = null;
     let light = 'original';
     let previewUrl = '';
     let previewReady = false;
@@ -1047,6 +1757,18 @@ function openComposer(initialMode = 'moment') {
           </div>
           <button type="button" class="icon-btn" data-close aria-label="Fechar">${icons.close}</button>
         </header>
+        <div class="field">
+          <span class="field__label">Publicar no grupo</span>
+          <div class="group-select" id="composer-groups" role="radiogroup" aria-label="Escolher grupo">
+            ${state.groups
+              .map(
+                (g) => `<button type="button" role="radio" class="g-filter ${g.id === selectedGroupId ? 'is-on' : ''}" data-pick-group="${esc(g.id)}" style="--gcolor:${safeAura(g.color, '#d95d39')}" aria-checked="${g.id === selectedGroupId}">
+                  <i class="g-dot"></i>${esc(g.name)}
+                </button>`
+              )
+              .join('')}
+          </div>
+        </div>
         <label class="drop" id="drop">
           <input type="file" accept="image/*,video/*" id="file-input" hidden>
           <span class="drop__icon">${icons.image}</span>
@@ -1080,7 +1802,7 @@ function openComposer(initialMode = 'moment') {
           <span class="field__count" id="text-count"></span>
         </label>
         <footer class="composer__foot">
-          <p class="composer__note" id="composer-note">Momentos ficam no seu perfil.</p>
+          <p class="composer__note" id="composer-note"></p>
           <button type="submit" class="btn btn--primary" id="publish" disabled>Publicar</button>
         </footer>
       </form>`,
@@ -1103,6 +1825,7 @@ function openComposer(initialMode = 'moment') {
     const useDriveInput = el.querySelector('#use-drive');
     const driveAuthArea = el.querySelector('#drive-auth-area');
 
+    const pickedGroup = () => state.groups.find((g) => g.id === selectedGroupId) || state.groups[0];
     const mustUseDrive = () => Boolean(file && (mediaKind === 'video' || isHeicFile(file) || file.size > LARGE_PHOTO_THRESHOLD));
 
     const updatePublishState = () => {
@@ -1119,7 +1842,7 @@ function openComposer(initialMode = 'moment') {
       if (!isDriveConfigured()) {
         driveAuthArea.innerHTML = `<div class="drive-alert" role="alert">
           <strong>Google Drive ainda não configurado neste servidor.</strong>
-          <span>Para enviar vídeos ou originais > 1 GB, configure o Client ID público OAuth (<code>GOOGLE_CLIENT_ID</code>) no Cloud Run. Fotos normais (&lt; 20 MB) continuam publicando normalmente sem Drive.</span>
+          <span>Configure <code>GOOGLE_CLIENT_ID</code> no Cloud Run para enviar vídeos ou originais > 1 GB.</span>
         </div>`;
         updatePublishState();
         return;
@@ -1131,7 +1854,7 @@ function openComposer(initialMode = 'moment') {
       }
       driveAuthArea.innerHTML = `<div class="drive-connect">
         <button type="button" class="gsi-material-button" id="drive-auth-btn">${icons.google}<span>Autorizar Google Drive</span></button>
-        <span>A Órbita só acessa a pasta criada por ela (<code>drive.file</code>).</span>
+        <span>A Órbita só acessa arquivos criados por ela (<code>drive.file</code>).</span>
       </div>`;
       el.querySelector('#drive-auth-btn')?.addEventListener('click', async () => {
         try {
@@ -1156,9 +1879,13 @@ function openComposer(initialMode = 'moment') {
       text.maxLength = max;
       const chars = [...text.value];
       if (chars.length > max) text.value = chars.slice(0, max).join('');
-      text.placeholder = mode === 'eco' ? 'Uma frase curta sobre a mídia (opcional)' : 'Conte a história dessa foto ou vídeo… use @ para marcar amigos';
+      const g = pickedGroup();
+      text.placeholder = mode === 'eco' ? 'Uma frase curta sobre a mídia (opcional)' : `Conte a história para ${g?.name || 'o grupo'}…`;
       el.querySelector('#text-label').textContent = mode === 'eco' ? 'Texto do eco' : 'Legenda';
-      el.querySelector('#composer-note').textContent = mode === 'eco' ? 'Ecos desaparecem 24 horas depois.' : 'Momentos ficam no seu perfil.';
+      el.querySelector('#composer-note').textContent =
+        mode === 'eco'
+          ? `Eco 24h em "${g?.name || ''}" (${g?.visibility === 'open' ? 'aberto' : 'privado'}).`
+          : `Visível ${g?.visibility === 'open' ? 'para o grupo aberto' : 'só para membros de'} "${g?.name || ''}".`;
       frame.classList.toggle('is-eco', mode === 'eco');
       publish.textContent = mode === 'eco' ? 'Soltar eco' : 'Publicar';
       updateCount();
@@ -1172,6 +1899,18 @@ function openComposer(initialMode = 'moment') {
         b.setAttribute('aria-checked', String(on));
       });
     };
+
+    $$('[data-pick-group]', el).forEach((b) =>
+      b.addEventListener('click', () => {
+        selectedGroupId = b.dataset.pickGroup;
+        $$('[data-pick-group]', el).forEach((x) => {
+          const on = x.dataset.pickGroup === selectedGroupId;
+          x.classList.toggle('is-on', on);
+          x.setAttribute('aria-checked', String(on));
+        });
+        applyMode();
+      })
+    );
 
     const setFile = (f) => {
       if (!f) return;
@@ -1258,28 +1997,26 @@ function openComposer(initialMode = 'moment') {
       e.preventDefault();
       if (e.dataTransfer.files?.length) setFile(e.dataTransfer.files[0]);
     });
-
     el.querySelector('#upload-cancel').addEventListener('click', () => abortCtrl?.abort());
 
     let publishing = false;
     el.querySelector('#composer').addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!file || publishing) return;
+      const targetGroup = pickedGroup();
+      if (!targetGroup) return toast('Escolha um grupo para publicar.');
 
-      // Confirmação explícita antes de gravar no Google Drive (workspace-integration §2)
       if (useDrive) {
         const isShared = Boolean(getSharedDriveFolderId());
         const confirmed = await confirmDialog(
           isShared ? 'Enviar arquivo para a pasta privada da galera no Drive?' : 'Enviar arquivo original para o seu Google Drive?',
           isShared
-            ? 'O arquivo será salvo diretamente na pasta privada "Órbita — Acervo da Galera" no Google Drive. Ele permanece privado — apenas quem tem acesso à pasta consegue ver ou assistir.'
-            : 'O arquivo será salvo na pasta "Órbita — Fotos & Vídeos" do seu Google Drive e compartilhado em modo somente leitura por link para que seus amigos consigam ver/assistir na Órbita.',
+            ? 'O arquivo será salvo diretamente na pasta privada "Órbita — Acervo da Galera" no Google Drive (sem link público aberto).'
+            : 'O arquivo será salvo na pasta "Órbita — Fotos & Vídeos" do seu Google Drive em modo leitura por link.',
           'Confirmar envio ao Drive',
           {
             danger: false,
-            details: isShared
-              ? `<span><strong>Ação:</strong> enviar arquivo para pasta privada compartilhada no Drive</span><span><strong>Arquivo:</strong> ${esc(file.name || 'mídia')} (${formatBytes(file.size)}) · 1 item</span>`
-              : `<span><strong>Ação:</strong> criar arquivo no Drive + link somente leitura</span><span><strong>Arquivo:</strong> ${esc(file.name || 'mídia')} (${formatBytes(file.size)}) · 1 item</span>`,
+            details: `<span><strong>Grupo:</strong> ${esc(targetGroup.name)}</span><span><strong>Arquivo:</strong> ${esc(file.name || 'mídia')} (${formatBytes(file.size)}) · 1 item</span>`,
           }
         );
         if (!confirmed) return;
@@ -1295,7 +2032,7 @@ function openComposer(initialMode = 'moment') {
 
       try {
         let image = '';
-        let aura = '#d95d39';
+        let aura = targetGroup.color || '#d95d39';
         let mediaDuration = 0;
         let mediaProvider = 'inline';
         let mediaRef = '';
@@ -1352,12 +2089,13 @@ function openComposer(initialMode = 'moment') {
           mediaSize: useDrive ? mediaSize : image.length,
           mediaDuration,
         };
-        if (mode === 'eco') await data.createEco(me, { ...payload, text: value });
-        else await data.createPost(me, { ...payload, caption: value });
+        if (mode === 'eco') await data.createEco(me, targetGroup, { ...payload, text: value });
+        else await data.createPost(me, targetGroup, { ...payload, caption: value });
         close();
-        toast(mode === 'eco' ? 'Eco solto! Ele some em 24h.' : mediaKind === 'video' ? 'Vídeo publicado!' : 'Momento publicado.');
-        if (location.hash === '#/' || location.hash === '') router();
-        else location.hash = '#/';
+        toast(mode === 'eco' ? `Eco solto em "${targetGroup.name}"!` : `Publicado em "${targetGroup.name}"!`);
+        if (currentPath()[0] === 'g' && currentPath()[1] === targetGroup.id) router();
+        else if (!currentPath()[0]) router();
+        else location.hash = `#/g/${targetGroup.id}`;
       } catch (err) {
         progressBox.hidden = true;
         toast(friendlyError(err));
@@ -1376,18 +2114,20 @@ function openComposer(initialMode = 'moment') {
 }
 
 // ============================================================
-// Tela: Explorar
+// Tela: Explorar (grupos abertos + memórias públicas)
 // ============================================================
 
 function mosaic(posts) {
   return posts
-    .map(
-      (p) => `<a class="tile" href="#/m/${esc(p.id)}" style="--aura:${safeAura(p.aura)}">
+    .map((p) => {
+      const gColor = safeAura(p.groupColor, '#d95d39');
+      return `<a class="tile" href="#/m/${esc(p.id)}" style="--aura:${safeAura(p.aura)};--gcolor:${gColor}">
         <img src="${esc(p.image)}" alt="Momento de ${esc(p.authorName)}" loading="lazy" decoding="async">
+        ${p.groupName ? `<span class="tile__grp"><i class="g-dot"></i>${esc(p.groupName)}</span>` : ''}
         ${p.mediaType === 'video' ? `<span class="tile__video">${icons.play}${p.mediaDuration ? `<span>${formatDuration(p.mediaDuration)}</span>` : ''}</span>` : ''}
         <span class="tile__veil"><span class="tile__who">@${esc(p.authorHandle)}</span>${p.caption ? `<span class="tile__cap">${esc([...p.caption].slice(0, 90).join(''))}</span>` : ''}</span>
-      </a>`
-    )
+      </a>`;
+    })
     .join('');
 }
 
@@ -1397,23 +2137,25 @@ async function exploreView(stale) {
     view.innerHTML = `
       <header class="page-head">
         <h1 class="page-head__title">Explorar</h1>
-        <p class="page-head__sub">Tudo o que está orbitando a rede agora.</p>
+        <p class="page-head__sub">Descubra grupos abertos e memórias públicas na Órbita.</p>
       </header>
-      ${emptyState('Entre para explorar a comunidade', 'Faça login com Google para ver momentos recentes e encontrar amigos pelo @apelido.', `<button class="btn btn--google" id="explore-signin">${icons.google}<span>Entrar com Google</span></button>`)}`;
+      ${emptyState('Entre para explorar', 'Faça login com Google para descobrir grupos abertos e buscar amigos pelo @apelido.', `<button class="btn btn--google" id="explore-signin">${icons.google}<span>Entrar com Google</span></button>`)}`;
     $('#explore-signin').addEventListener('click', () => withProfile(() => {}));
     return;
   }
+
   view.innerHTML = `
     <header class="page-head">
       <h1 class="page-head__title">Explorar</h1>
-      <p class="page-head__sub">Tudo o que está orbitando a rede agora.</p>
+      <p class="page-head__sub">Grupos abertos para você entrar e memórias públicas. Grupos privados nunca aparecem aqui.</p>
     </header>
     <form class="search" id="search-form" role="search">
       ${icons.search}<span class="search__at">@</span>
-      <input id="search-input" placeholder="encontre alguém pelo apelido" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Apelido">
+      <input id="search-input" placeholder="encontre um amigo pelo apelido" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Apelido">
       <button class="btn btn--ink btn--small" id="search-go">Buscar</button>
     </form>
-    <div class="people-strip" id="people-strip"></div>
+    <section id="open-groups-sec"></section>
+    <h2 class="section-title">Memórias de grupos abertos</h2>
     <div class="mosaic" id="mosaic">${Array.from({ length: 6 }, (_, k) => `<div class="tile tile--ghost" style="height:${[220, 300, 260, 340, 200, 280][k]}px"></div>`).join('')}</div>`;
 
   $('#search-form').addEventListener('submit', async (e) => {
@@ -1429,27 +2171,52 @@ async function exploreView(stale) {
     }
   });
 
-  data
-    .listNewUsers(16)
-    .then((users) => {
-      if (stale()) return;
-      const list = users.filter((u) => u.uid !== state.profile?.uid);
-      $('#people-strip').innerHTML = list.length
-        ? `<h2 class="section-title">Pessoas na rede</h2><div class="people-strip__track">${list
-            .map(
-              (u) => `<a class="person-card" href="#/u/${esc(u.handle)}">${avatar({ photo: u.photoURL, name: u.displayName, seed: u.uid, size: 52 })}
-                <strong>${esc(u.displayName)}</strong><span>@${esc(u.handle)}</span></a>`
-            )
-            .join('')}</div>`
-        : '';
-    })
-    .catch(() => {});
-
-  const posts = await data.explorePosts(60);
+  const [openGroups, openPosts] = await Promise.all([
+    data.listOpenGroups(20).catch(() => []),
+    data.exploreOpenPosts(60).catch(() => []),
+  ]);
   if (stale()) return;
-  $('#mosaic').innerHTML = posts.length
-    ? mosaic(posts)
-    : emptyState('Nada orbitando ainda', 'Seja a primeira pessoa a publicar um momento.', '<button class="btn btn--primary" data-create>Publicar</button>');
+
+  const ogBox = $('#open-groups-sec');
+  ogBox.innerHTML = openGroups.length
+    ? `<h2 class="section-title">Grupos abertos</h2><div class="open-groups-track">${openGroups
+        .map((g) => {
+          const joined = state.groups.some((x) => x.id === g.id);
+          return `<article class="og-card" style="--gcolor:${safeAura(g.color, '#d95d39')}">
+            <a class="og-card__info" href="#/g/${esc(g.id)}">
+              <span class="og-card__title"><i class="g-dot"></i><strong>${esc(g.name)}</strong></span>
+              <span class="og-card__meta">${(g.memberIds || []).length} membro(s)</span>
+            </a>
+            ${
+              joined
+                ? `<a class="btn btn--ghost btn--small" href="#/g/${esc(g.id)}">Abrir</a>`
+                : `<button class="btn btn--soft btn--small" data-join-open="${esc(g.id)}">Entrar</button>`
+            }
+          </article>`;
+        })
+        .join('')}</div>`
+    : '';
+
+  $$('[data-join-open]', ogBox).forEach((b) =>
+    b.addEventListener('click', () =>
+      withProfile(async (me) => {
+        const g = openGroups.find((x) => x.id === b.dataset.joinOpen);
+        if (!g) return;
+        b.disabled = true;
+        try {
+          await data.joinGroupDirect(me, g);
+          toast(`Você entrou no grupo aberto "${g.name}"!`);
+          location.hash = `#/g/${g.id}`;
+        } finally {
+          b.disabled = false;
+        }
+      })
+    )
+  );
+
+  $('#mosaic').innerHTML = openPosts.length
+    ? mosaic(openPosts)
+    : emptyState('Nenhum momento público ainda', 'Crie um grupo aberto ou explore os seus grupos privados.', '<button class="btn btn--primary" data-new-group>Criar grupo</button>');
 }
 
 // ============================================================
@@ -1465,16 +2232,24 @@ async function postView(id, stale) {
   }
   view.innerHTML = `<button class="back" id="back-btn">${icons.back}<span>Voltar</span></button><div class="feed">${skeletonPosts(1)}</div>`;
   $('#back-btn').addEventListener('click', () => (history.length > 1 ? history.back() : (location.hash = '#/')));
-  const p = await data.getPost(id);
+
+  let p = null;
+  try {
+    p = await data.getPost(id);
+  } catch {
+    if (stale()) return;
+    view.innerHTML = emptyState('Momento de um grupo privado', 'Apenas membros do grupo conseguem ver esta publicação.', '<a class="btn btn--soft" href="#/">Voltar ao feed</a>');
+    return;
+  }
   if (stale()) return;
   if (!p) {
-    view.innerHTML = emptyState('Esse momento saiu de órbita', 'Ele pode ter sido apagado pelo autor.', '<a class="btn btn--soft" href="#/explorar">Explorar</a>');
+    view.innerHTML = emptyState('Esse momento saiu de órbita', 'Ele pode ter sido apagado pelo autor.', '<a class="btn btn--soft" href="#/">Voltar ao feed</a>');
     return;
   }
   view.innerHTML = `
     <button class="back" id="back-btn">${icons.back}<span>Voltar</span></button>
     <div class="post-page">
-      ${postCard(p, { big: true })}
+      ${postCard(p, { big: true, showGroup: true })}
       <section class="comments" style="--aura:${safeAura(p.aura)}" aria-label="Comentários">
         <h2 class="comments__title">Conversa</h2>
         <ol class="comments__list" id="comments-list"><li class="comments__loading">Carregando…</li></ol>
@@ -1491,7 +2266,7 @@ async function postView(id, stale) {
 
   const list = $('#comments-list');
   const unsub = data.listenComments(
-    p.id,
+    p,
     (comments) => {
       if (stale()) return;
       const n = card.querySelector('[data-n="comments"]');
@@ -1547,13 +2322,13 @@ async function postView(id, stale) {
 }
 
 // ============================================================
-// Tela: Perfil
+// Tela: Perfil (#/u/{handle})
 // ============================================================
 
 async function profileView(handle, stale) {
   const view = $('#view');
   if (!state.user) {
-    view.innerHTML = emptyState(`Entre para ver @${handle}`, 'Faça login com Google para ver perfis, seguidores e momentos.', `<button class="btn btn--google" id="profile-signin">${icons.google}<span>Entrar com Google</span></button>`);
+    view.innerHTML = emptyState(`Entre para ver @${handle}`, 'Faça login com Google para ver perfis e grupos em comum.', `<button class="btn btn--google" id="profile-signin">${icons.google}<span>Entrar com Google</span></button>`);
     $('#profile-signin').addEventListener('click', () => withProfile(() => {}));
     return;
   }
@@ -1565,16 +2340,14 @@ async function profileView(handle, stale) {
     view.innerHTML = emptyState('Perfil não encontrado', `Ninguém usa o apelido @${handle}.`, '<a class="btn btn--soft" href="#/explorar">Explorar</a>');
     return;
   }
-  const [posts, totalPosts, followers, following] = await Promise.all([
-    data.userPosts(u.uid),
-    data.countUserPosts(u.uid).catch(() => null),
-    data.countFollowers(u.uid).catch(() => 0),
-    data.countFollowing(u.uid).catch(() => 0),
-  ]);
+
+  const sharedGroups = isMe
+    ? state.groups
+    : state.groups.filter((g) => (g.memberIds || []).includes(u.uid));
+  const sharedPrivate = sharedGroups.filter((g) => g.visibility === 'private');
+  const posts = await data.visibleUserPosts(u.uid, sharedPrivate);
   if (stale()) return;
-  const aura = safeAura(posts[0]?.aura, '#d9774f');
-  let followerCount = followers;
-  const iFollow = state.following.has(u.uid);
+  const aura = safeAura(posts[0]?.aura || sharedGroups[0]?.color, '#d9774f');
 
   view.innerHTML = `
     <section class="profile" style="--aura:${aura}">
@@ -1588,48 +2361,38 @@ async function profileView(handle, stale) {
       </div>
       ${u.bio ? `<p class="profile__bio">${richText(u.bio)}</p>` : ''}
       <dl class="profile__stats">
-        <div><dt>momentos</dt><dd>${fmtCount(totalPosts ?? posts.length)}</dd></div>
-        <div><dt>seguidores</dt><dd id="followers-n">${fmtCount(followerCount)}</dd></div>
-        <div><dt>seguindo</dt><dd>${fmtCount(following)}</dd></div>
+        <div><dt>memórias visíveis</dt><dd>${fmtCount(posts.length)}</dd></div>
+        <div><dt>${isMe ? 'meus grupos' : 'grupos em comum'}</dt><dd>${fmtCount(sharedGroups.length)}</dd></div>
       </dl>
-      <div class="profile__actions">
-        ${
-          isMe
-            ? `<button class="btn btn--soft" id="edit-profile">${icons.edit}<span>Editar perfil</span></button>
-               <button class="btn btn--primary" data-create>${icons.plus}<span>Novo momento</span></button>
-               <button class="btn btn--ghost" id="profile-signout">${icons.logout}<span>Sair</span></button>`
-            : `<button class="btn ${iFollow ? 'btn--ghost' : 'btn--primary'}" id="follow-btn">${iFollow ? 'Seguindo' : 'Seguir'}</button>`
-        }
-      </div>
+      ${
+        sharedGroups.length
+          ? `<div class="profile__groups">${sharedGroups
+              .map(
+                (g) => `<a class="g-pill" href="#/g/${esc(g.id)}" style="--gcolor:${safeAura(g.color, '#d95d39')}"><i class="g-dot"></i>${esc(g.name)}</a>`
+              )
+              .join('')}</div>`
+          : ''
+      }
+      ${
+        isMe
+          ? `<div class="profile__actions">
+              <button class="btn btn--soft" id="edit-profile">${icons.edit}<span>Editar perfil</span></button>
+              <button class="btn btn--primary" data-create>${icons.plus}<span>Publicar</span></button>
+              <button class="btn btn--ghost" id="profile-signout">${icons.logout}<span>Sair</span></button>
+            </div>`
+          : ''
+      }
     </section>
     <div class="mosaic mosaic--profile" id="profile-mosaic">${
       posts.length
         ? mosaic(posts)
-        : emptyState(isMe ? 'Seu perfil está esperando' : 'Nenhum momento ainda', isMe ? 'Publique sua primeira foto antiga ou vídeo.' : `@${u.handle} ainda não publicou.`)
+        : emptyState(
+            isMe ? 'Seu perfil está esperando' : 'Nenhuma memória visível',
+            isMe ? 'Publique sua primeira foto antiga ou vídeo em um grupo.' : `Memórias de grupos privados só aparecem para quem está no mesmo grupo.`
+          )
     }</div>`;
 
   $('#profile-signout')?.addEventListener('click', doSignOut);
-
-  $('#follow-btn')?.addEventListener('click', () =>
-    withProfile(async (me) => {
-      if (me.uid === u.uid) return;
-      const btn = $('#follow-btn');
-      if (btn.disabled) return;
-      const on = !state.following.has(u.uid);
-      btn.disabled = true;
-      try {
-        await data.setFollow(me, u.uid, on);
-        on ? state.following.add(u.uid) : state.following.delete(u.uid);
-        followerCount = Math.max(0, followerCount + (on ? 1 : -1));
-        $('#followers-n').textContent = fmtCount(followerCount);
-        btn.textContent = on ? 'Seguindo' : 'Seguir';
-        btn.classList.toggle('btn--ghost', on);
-        btn.classList.toggle('btn--primary', !on);
-      } finally {
-        btn.disabled = false;
-      }
-    })
-  );
 
   $('#edit-profile')?.addEventListener('click', () => {
     const { el, close } = openModal(
@@ -1637,7 +2400,6 @@ async function profileView(handle, stale) {
         <h2 class="dialog__title">Editar perfil</h2>
         <label class="field"><span class="field__label">Nome</span><input class="input" id="pf-name" maxlength="${data.LIMITS.name}" value="${esc(u.displayName)}" required></label>
         <label class="field"><span class="field__label">Bio</span><textarea class="input" id="pf-bio" rows="3" maxlength="${data.LIMITS.bio}">${esc(u.bio || '')}</textarea></label>
-        <p class="field__hint">Momentos antigos continuam mostrando o nome da época em que foram publicados — veja por que no guia de arquitetura.</p>
         <div class="dialog__actions"><button type="button" class="btn btn--ghost" data-close>Cancelar</button><button class="btn btn--primary" id="pf-save">Salvar</button></div>
       </form>`,
       { className: 'modal--small' }
@@ -1677,11 +2439,11 @@ async function signalsView() {
   view.innerHTML = `
     <header class="page-head">
       <h1 class="page-head__title">Sinais</h1>
-      <p class="page-head__sub">Quem soltou faíscas, comentou ou começou a te seguir.</p>
+      <p class="page-head__sub">Faíscas, comentários e novos amigos entrando nos seus grupos.</p>
     </header>
     <ol class="signals" id="signals"></ol>`;
   if (!state.profile) {
-    $('#signals').outerHTML = emptyState('Entre para receber sinais', 'Seus sinais chegam ao vivo quando alguém interage com você.', `<button class="btn btn--google" id="signals-signin">${icons.google}<span>Entrar com Google</span></button>`);
+    $('#signals').outerHTML = emptyState('Entre para receber sinais', 'Seus sinais chegam ao vivo quando alguém interage nos grupos.', `<button class="btn btn--google" id="signals-signin">${icons.google}<span>Entrar com Google</span></button>`);
     $('#signals-signin').addEventListener('click', () => withProfile(() => {}));
     return;
   }
@@ -1693,19 +2455,20 @@ function renderSignalsList() {
   if (!list) return;
   const items = state.notifs;
   if (!items.length) {
-    list.innerHTML = `<li class="signals__empty">${emptyState('Tudo calmo por aqui', 'Quando alguém interagir com você, o sinal aparece na hora.')}</li>`;
+    list.innerHTML = `<li class="signals__empty">${emptyState('Tudo calmo por aqui', 'Quando alguém interagir ou entrar em um grupo seu, aparece aqui na hora.')}</li>`;
     return;
   }
   list.innerHTML = items
     .map((n) => {
-      const href = n.type === 'follow' ? `#/u/${esc(n.actorHandle)}` : `#/m/${esc(n.postId)}`;
+      const href = n.type === 'join' ? `#/g/${esc(n.groupId)}` : `#/m/${esc(n.postId)}`;
+      const grpSuffix = n.groupName ? ` em <strong>${esc(n.groupName)}</strong>` : '';
       const text =
         n.type === 'spark'
-          ? 'soltou uma faísca no seu momento'
+          ? `soltou uma faísca no seu momento${grpSuffix}`
           : n.type === 'comment'
-          ? `comentou: “${esc(n.preview)}”`
-          : 'começou a te seguir';
-      const icon = n.type === 'spark' ? icons.spark : n.type === 'comment' ? icons.comment : icons.user;
+          ? `comentou${grpSuffix}: “${esc(n.preview)}”`
+          : `entrou no grupo <strong>${esc(n.groupName)}</strong>`;
+      const icon = n.type === 'spark' ? icons.spark : n.type === 'comment' ? icons.comment : icons.groups;
       return `<li class="signal ${n.read ? '' : 'is-new'} signal--${esc(n.type)}">
         <a class="signal__link" href="${href}">
           <span class="signal__avatar">${avatar({ photo: n.actorPhoto, name: n.actorName, seed: n.actorId, size: 44 })}<b>${icon}</b></span>
@@ -1752,7 +2515,7 @@ function renderBackstage() {
       <h2>Bastidores</h2>
       <button class="icon-btn" id="bs-close" aria-label="Fechar bastidores">${icons.close}</button>
     </header>
-    <p class="bs__intro">Cada toque na Órbita vira leituras, escritas ou uploads em pedaços. Use a rede e acompanhe aqui, em tempo real, o que acontece por trás.</p>
+    <p class="bs__intro">Cada toque na Órbita vira consultas por grupo, escritas ou uploads em pedaços. Acompanhe em tempo real o que acontece por trás.</p>
     <div class="bs__stats" id="bs-stats"></div>
     <div class="bs__legend">
       <span class="bs-kind bs-kind--read">LEITURA</span> buscar dados
@@ -1803,7 +2566,13 @@ function boot() {
   document.addEventListener('click', (e) => {
     if (e.target.closest('[data-create]')) {
       e.preventDefault();
-      openComposer('moment');
+      const [route, gid] = currentPath();
+      openComposer('moment', route === 'g' ? gid : null);
+    } else if (e.target.closest('[data-new-group]')) {
+      e.preventDefault();
+      openGroupModal().then((created) => {
+        if (created) location.hash = `#/g/${created.id}`;
+      });
     } else if (e.target.closest('[data-backstage]')) {
       e.preventDefault();
       toggleBackstage();

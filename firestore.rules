@@ -1,41 +1,40 @@
 rules_version = '2';
 
-// Assumed Data Model:
-//   - /users/{uid}: uid (string, == uid, immutable), handle (string, ^[a-z0-9_.]{3,20}$, immutable),
-//     displayName (string, 1..40), photoURL (string, <= 500, http(s) or empty, immutable),
-//     bio (string, <= 160), createdAt (timestamp, immutable). No PII (no email/phone).
-//   - /handles/{handle}: uid (string, == request.auth.uid). Unique username reservation paired atomically with /users/{uid}.
-//   - /posts/{postId}: authorId (string, immutable), authorHandle/authorName/authorPhoto (denormalized from /users/{uid}, immutable),
-//     mediaType (image|video, immutable), mediaProvider (inline|gdrive, immutable), mediaRef (empty for inline, Drive fileId for gdrive, immutable),
-//     mediaMime (string <= 100, immutable), mediaSize (int 0..5TiB, immutable), mediaDuration (int 0..86400, immutable),
-//     image (string, 30..700000, jpeg/png/webp base64 data URL, immutable), caption (string, <= 2200, mutable by author),
-//     aura (string, ^#[0-9a-fA-F]{6}$, immutable), filter (enum, immutable), createdAt (timestamp, immutable).
-//   - /sparks/{sparkId} (ID: {postId}_{userId}): postId, userId, postAuthorId (strings <= 128), createdAt (timestamp).
-//   - /comments/{commentId}: postId (string <= 128), authorId/authorHandle/authorName/authorPhoto, text (string 1..500), createdAt (timestamp).
-//   - /follows/{followId} (ID: {followerId}_{followingId}): followerId, followingId (strings <= 128, distinct), createdAt (timestamp).
-//   - /ecos/{ecoId}: authorId/authorHandle/authorName/authorPhoto, mediaType/mediaProvider/mediaRef/mediaMime/mediaSize/mediaDuration,
-//     image (string 30..700000, jpeg/png/webp base64 data URL), text (string <= 120), aura (^#[0-9a-fA-F]{6}$), filter (enum), createdAt (timestamp).
-//   - /notifications/{notificationId}: recipientId, actorId, actorHandle, actorName, actorPhoto,
-//     type (spark|comment|follow), postId, commentId, preview (<= 140), read (bool), createdAt (timestamp).
+// Assumed Data Model (Group-First Social Network):
+//   - /users/{uid}: uid (== uid, immutable), handle (^[a-z0-9_.]{3,20}$, immutable), displayName (1..40),
+//     photoURL (<= 500, http(s) or empty, immutable), bio (<= 160), createdAt (timestamp, immutable). No PII.
+//   - /handles/{handle}: uid (== request.auth.uid). Unique username reservation paired atomically with /users/{uid}.
+//   - /groups/{groupId}: name (1..40), description (<= 200), color (^#[0-9a-fA-F]{6}$), visibility (open|private, immutable),
+//     ownerId (immutable), memberIds (list 1..200 unique UIDs, always contains ownerId),
+//     inviteCode (^[a-z0-9]{12,24}$), createdAt (timestamp, immutable). No PII (email invites stored separately).
+//   - /groupEmailInvites/{inviteId} (ID: {groupId}_{email}): groupId, groupName, groupColor, visibility, email (lowercase 5..254),
+//     invitedBy (owner), createdAt. Strictly private to group owner and matching verified invitee; consumed atomically on join.
+//   - /groupInvites/{inviteCode}: code (== inviteCode), groupId, groupName, groupColor, visibility, createdBy (owner), active (bool), createdAt.
+//   - /groupJoins/{joinId} (ID: {groupId}_{uid}): groupId, uid, inviteCode, createdAt. Fresh atomic proof (createdAt == request.time) on invite join.
+//   - /posts/{postId}: groupId, groupName, groupColor, groupVisibility (immutable, validated against /groups/{groupId}),
+//     authorId/authorHandle/authorName/authorPhoto, mediaType (image|video), mediaProvider (inline|gdrive),
+//     mediaRef (empty for inline, Drive ID for gdrive), mediaMime, mediaSize (0..5TiB), mediaDuration (0..86400),
+//     image (30..700000, jpeg/png/webp base64), caption (<= 2200, mutable by author), aura, filter, createdAt.
+//   - /sparks/{sparkId} (ID: {postId}_{userId}): postId, groupId, groupVisibility, userId, postAuthorId, createdAt.
+//   - /comments/{commentId}: postId, groupId, groupVisibility, authorId/authorHandle/authorName/authorPhoto, text (1..500), createdAt.
+//   - /ecos/{ecoId}: groupId, groupName, groupColor, groupVisibility, author fields, media fields, image, text (<= 120), aura, filter, createdAt.
+//   - /notifications/{notificationId}: recipientId, actor fields, type (spark|comment|join), groupId, groupName, postId, commentId, preview (<= 140), read, createdAt.
 //
 // Access Matrix:
-//   - /users/{uid}: get/list: authenticated (PII-free profiles); create: owner with atomic /handles/{handle};
-//     update: owner -> [displayName, bio] only; delete: none.
-//   - /handles/{handle}: get: authenticated; list: none; create: authenticated (uid == auth.uid) with atomic /users/{uid};
-//     update/delete: none.
-//   - /posts/{postId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile);
-//     update: author -> [caption] only; delete: author.
-//   - /sparks/{sparkId}: get/list: authenticated; create: authenticated with profile (ID == {postId}_{auth.uid}, target post exists);
-//     update: none; delete: spark owner (userId == auth.uid).
-//   - /comments/{commentId}: get/list: authenticated; create: authenticated (authorId == auth.uid, matches profile, post exists);
-//     update: none; delete: comment author OR target post author.
-//   - /follows/{followId}: get/list: authenticated; create: authenticated with profile (ID == {auth.uid}_{followingId}, no self-follow, target exists);
-//     update: none; delete: follower (followerId == auth.uid).
-//   - /ecos/{ecoId}: get: authenticated (author or < 24h); list: authenticated (author or < 25h);
-//     create: authenticated (authorId == auth.uid, matches profile); update: none; delete: eco author.
-//   - /notifications/{notificationId}: get/list: recipientId == auth.uid only (private);
-//     create: authenticated actor (actorId == auth.uid, recipientId != auth.uid, read == false, matches profile, deterministic ID & proof);
-//     update: recipientId -> [read] (true) only; delete: recipientId.
+//   - /users/{uid}: get: authenticated (PII-free); list: none; create: owner + atomic /handles; update: owner [displayName, bio]; delete: none.
+//   - /handles/{handle}: get: authenticated; list: none; create: authenticated + atomic /users; update/delete: none.
+//   - /groups/{groupId}: get/list: authenticated && (open || member);
+//     create: authenticated with profile (ownerId == auth.uid, memberIds == [auth.uid], atomic /groupInvites);
+//     update: owner (edit metadata/rotate invite/remove non-owner members) OR self-join (open / atomic consumed /groupEmailInvites / fresh active /groupJoins) OR self-leave (non-owner);
+//     delete: owner.
+//   - /groupEmailInvites/{inviteId}: get/list: owner OR matching verified email; create: group owner; update: none; delete: owner OR matching verified email.
+//   - /groupInvites/{inviteCode}: get: authenticated (holder of unguessable code); list: owner only; create/update/delete: group owner only.
+//   - /groupJoins/{joinId}: get/list/delete: uid == auth.uid; create/update: uid == auth.uid with valid active /groupInvites/{inviteCode} (immutable groupId, uid).
+//   - /posts/{postId}: get/list: authenticated && readable group (open or member); create: group member; update: author [caption] only; delete: author OR group owner.
+//   - /sparks/{sparkId}: get: own non-existent spark OR readable group; list: readable group; create: readable group & profile & ID == {postId}_{uid}; delete: spark owner.
+//   - /comments/{commentId}: get/list: readable group; create: readable group & profile; delete: comment author OR post author OR group owner.
+//   - /ecos/{ecoId}: get/list: readable group && (author || < 24h); create: group member; delete: eco author OR group owner.
+//   - /notifications/{notificationId}: get/list/delete: recipientId == auth.uid; create: actor with deterministic ID & server proof; update: recipient [read=true].
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -64,6 +63,27 @@ service cloud.firestore {
       return h is string && h.matches('^[a-z0-9_.]{3,20}$');
     }
 
+    function isValidInviteCode(c) {
+      return c is string && c.matches('^[a-z0-9]{12,24}$');
+    }
+
+    function isValidLowerEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 254
+        && email.matches('^[a-z0-9._%+-]+@[a-z0-9.-]+[.][a-z]{2,}$');
+    }
+
+    function hasVerifiedEmail() {
+      return request.auth.token.get('email_verified', false) == true
+        && request.auth.token.get('email', '') is string
+        && request.auth.token.get('email', '').size() >= 5;
+    }
+
+    function callerEmailLower() {
+      return request.auth.token.get('email', '').lower();
+    }
+
     function isValidPhotoUrl(url) {
       return url is string
         && url.size() <= 500
@@ -87,6 +107,10 @@ service cloud.firestore {
       return f is string && f in ['original', 'brasa', 'neblina', 'mare', 'poente', 'grafite'];
     }
 
+    function isValidVisibility(v) {
+      return v is string && v in ['open', 'private'];
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128;
     }
@@ -102,11 +126,39 @@ service cloud.firestore {
         && data.mediaDuration is int && data.mediaDuration >= 0 && data.mediaDuration <= 86400;
     }
 
+    function hasProfile() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
     function matchesOwnProfile(handle, name, photo) {
-      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+      return hasProfile()
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.handle == handle
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayName == name
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.photoURL == photo;
+    }
+
+    function isGroupMember(groupId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId))
+        && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds;
+    }
+
+    function isGroupOwner(groupId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId))
+        && get(/databases/$(database)/documents/groups/$(groupId)).data.ownerId == request.auth.uid;
+    }
+
+    function canReadGroup(groupId, groupVisibility) {
+      return groupVisibility == 'open'
+        || (exists(/databases/$(database)/documents/groups/$(groupId))
+          && (get(/databases/$(database)/documents/groups/$(groupId)).data.visibility == 'open'
+            || request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds));
+    }
+
+    function matchesGroupMeta(groupId, groupName, groupColor, groupVisibility) {
+      return exists(/databases/$(database)/documents/groups/$(groupId))
+        && get(/databases/$(database)/documents/groups/$(groupId)).data.name == groupName
+        && get(/databases/$(database)/documents/groups/$(groupId)).data.color == groupColor
+        && get(/databases/$(database)/documents/groups/$(groupId)).data.visibility == groupVisibility;
     }
 
     function isValidUser(data) {
@@ -120,17 +172,72 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidGroup(data) {
+      return hasRequiredFields(data, ['name', 'description', 'color', 'visibility', 'ownerId', 'memberIds', 'inviteCode', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['name', 'description', 'color', 'visibility', 'ownerId', 'memberIds', 'inviteCode', 'createdAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && data.description is string && data.description.size() <= 200
+        && isValidAura(data.color)
+        && isValidVisibility(data.visibility)
+        && isValidId(data.ownerId)
+        && data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 200
+        && data.memberIds.toSet().size() == data.memberIds.size()
+        && data.ownerId in data.memberIds
+        && isValidInviteCode(data.inviteCode)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGroupEmailInvite(data) {
+      return hasRequiredFields(data, ['groupId', 'groupName', 'groupColor', 'visibility', 'email', 'invitedBy', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['groupId', 'groupName', 'groupColor', 'visibility', 'email', 'invitedBy', 'createdAt'])
+        && isValidId(data.groupId)
+        && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 40
+        && isValidAura(data.groupColor)
+        && isValidVisibility(data.visibility)
+        && isValidLowerEmail(data.email)
+        && isValidId(data.invitedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGroupInvite(data) {
+      return hasRequiredFields(data, ['code', 'groupId', 'groupName', 'groupColor', 'visibility', 'createdBy', 'active', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['code', 'groupId', 'groupName', 'groupColor', 'visibility', 'createdBy', 'active', 'createdAt'])
+        && isValidInviteCode(data.code)
+        && isValidId(data.groupId)
+        && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 40
+        && isValidAura(data.groupColor)
+        && isValidVisibility(data.visibility)
+        && isValidId(data.createdBy)
+        && data.active is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGroupJoin(data) {
+      return hasRequiredFields(data, ['groupId', 'uid', 'inviteCode', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['groupId', 'uid', 'inviteCode', 'createdAt'])
+        && isValidId(data.groupId)
+        && isValidId(data.uid)
+        && isValidInviteCode(data.inviteCode)
+        && data.createdAt is timestamp;
+    }
+
     function isValidPost(data) {
       return hasRequiredFields(data, [
+          'groupId', 'groupName', 'groupColor', 'groupVisibility',
           'authorId', 'authorHandle', 'authorName', 'authorPhoto',
           'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
           'image', 'caption', 'aura', 'filter', 'createdAt'
         ])
         && hasOnlyAllowedFields(data, [
+          'groupId', 'groupName', 'groupColor', 'groupVisibility',
           'authorId', 'authorHandle', 'authorName', 'authorPhoto',
           'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
           'image', 'caption', 'aura', 'filter', 'createdAt'
         ])
+        && isValidId(data.groupId)
+        && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 40
+        && isValidAura(data.groupColor)
+        && isValidVisibility(data.groupVisibility)
         && isValidId(data.authorId)
         && isValidHandle(data.authorHandle)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
@@ -144,18 +251,22 @@ service cloud.firestore {
     }
 
     function isValidSpark(data) {
-      return hasRequiredFields(data, ['postId', 'userId', 'postAuthorId', 'createdAt'])
-        && hasOnlyAllowedFields(data, ['postId', 'userId', 'postAuthorId', 'createdAt'])
+      return hasRequiredFields(data, ['postId', 'groupId', 'groupVisibility', 'userId', 'postAuthorId', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['postId', 'groupId', 'groupVisibility', 'userId', 'postAuthorId', 'createdAt'])
         && isValidId(data.postId)
+        && isValidId(data.groupId)
+        && isValidVisibility(data.groupVisibility)
         && isValidId(data.userId)
         && isValidId(data.postAuthorId)
         && data.createdAt is timestamp;
     }
 
     function isValidComment(data) {
-      return hasRequiredFields(data, ['postId', 'authorId', 'authorHandle', 'authorName', 'authorPhoto', 'text', 'createdAt'])
-        && hasOnlyAllowedFields(data, ['postId', 'authorId', 'authorHandle', 'authorName', 'authorPhoto', 'text', 'createdAt'])
+      return hasRequiredFields(data, ['postId', 'groupId', 'groupVisibility', 'authorId', 'authorHandle', 'authorName', 'authorPhoto', 'text', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['postId', 'groupId', 'groupVisibility', 'authorId', 'authorHandle', 'authorName', 'authorPhoto', 'text', 'createdAt'])
         && isValidId(data.postId)
+        && isValidId(data.groupId)
+        && isValidVisibility(data.groupVisibility)
         && isValidId(data.authorId)
         && isValidHandle(data.authorHandle)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
@@ -164,26 +275,23 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    function isValidFollow(data) {
-      return hasRequiredFields(data, ['followerId', 'followingId', 'createdAt'])
-        && hasOnlyAllowedFields(data, ['followerId', 'followingId', 'createdAt'])
-        && isValidId(data.followerId)
-        && isValidId(data.followingId)
-        && data.followerId != data.followingId
-        && data.createdAt is timestamp;
-    }
-
     function isValidEco(data) {
       return hasRequiredFields(data, [
+          'groupId', 'groupName', 'groupColor', 'groupVisibility',
           'authorId', 'authorHandle', 'authorName', 'authorPhoto',
           'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
           'image', 'text', 'aura', 'filter', 'createdAt'
         ])
         && hasOnlyAllowedFields(data, [
+          'groupId', 'groupName', 'groupColor', 'groupVisibility',
           'authorId', 'authorHandle', 'authorName', 'authorPhoto',
           'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
           'image', 'text', 'aura', 'filter', 'createdAt'
         ])
+        && isValidId(data.groupId)
+        && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 40
+        && isValidAura(data.groupColor)
+        && isValidVisibility(data.groupVisibility)
         && isValidId(data.authorId)
         && isValidHandle(data.authorHandle)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
@@ -197,15 +305,23 @@ service cloud.firestore {
     }
 
     function isValidNotification(data) {
-      return hasRequiredFields(data, ['recipientId', 'actorId', 'actorHandle', 'actorName', 'actorPhoto', 'type', 'postId', 'commentId', 'preview', 'read', 'createdAt'])
-        && hasOnlyAllowedFields(data, ['recipientId', 'actorId', 'actorHandle', 'actorName', 'actorPhoto', 'type', 'postId', 'commentId', 'preview', 'read', 'createdAt'])
+      return hasRequiredFields(data, [
+          'recipientId', 'actorId', 'actorHandle', 'actorName', 'actorPhoto',
+          'type', 'groupId', 'groupName', 'postId', 'commentId', 'preview', 'read', 'createdAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'recipientId', 'actorId', 'actorHandle', 'actorName', 'actorPhoto',
+          'type', 'groupId', 'groupName', 'postId', 'commentId', 'preview', 'read', 'createdAt'
+        ])
         && isValidId(data.recipientId)
         && isValidId(data.actorId)
         && data.recipientId != data.actorId
         && isValidHandle(data.actorHandle)
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 40
         && isValidPhotoUrl(data.actorPhoto)
-        && data.type is string && data.type in ['spark', 'comment', 'follow']
+        && data.type is string && data.type in ['spark', 'comment', 'join']
+        && data.groupId is string && data.groupId.size() <= 128
+        && data.groupName is string && data.groupName.size() <= 40
         && data.postId is string && data.postId.size() <= 128
         && data.commentId is string && data.commentId.size() <= 128
         && data.preview is string && data.preview.size() <= 140
@@ -216,35 +332,48 @@ service cloud.firestore {
     function hasValidNotificationProof(data, notificationId) {
       return (data.type == 'spark'
           && isValidId(data.postId)
+          && isValidId(data.groupId)
           && data.commentId == ''
           && data.preview == ''
           && notificationId == 'spark_' + data.postId + '_' + request.auth.uid
           && exists(/databases/$(database)/documents/sparks/$(data.postId + '_' + request.auth.uid))
           && exists(/databases/$(database)/documents/posts/$(data.postId))
-          && get(/databases/$(database)/documents/posts/$(data.postId)).data.authorId == data.recipientId)
-        || (data.type == 'follow'
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.authorId == data.recipientId
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.groupId == data.groupId
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.groupName == data.groupName)
+        || (data.type == 'join'
+          && isValidId(data.groupId)
           && data.postId == ''
           && data.commentId == ''
           && data.preview == ''
-          && notificationId == 'follow_' + request.auth.uid + '_' + data.recipientId
-          && exists(/databases/$(database)/documents/follows/$(request.auth.uid + '_' + data.recipientId)))
+          && notificationId == 'join_' + data.groupId + '_' + request.auth.uid
+          && exists(/databases/$(database)/documents/groups/$(data.groupId))
+          && request.auth.uid in get(/databases/$(database)/documents/groups/$(data.groupId)).data.memberIds
+          && get(/databases/$(database)/documents/groups/$(data.groupId)).data.ownerId == data.recipientId
+          && get(/databases/$(database)/documents/groups/$(data.groupId)).data.name == data.groupName)
         || (data.type == 'comment'
           && isValidId(data.postId)
+          && isValidId(data.groupId)
           && isValidId(data.commentId)
           && notificationId == 'comment_' + data.commentId
+          && !exists(/databases/$(database)/documents/comments/$(data.commentId))
           && existsAfter(/databases/$(database)/documents/comments/$(data.commentId))
           && getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.authorId == request.auth.uid
           && getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.postId == data.postId
+          && getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.groupId == data.groupId
           && ((getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text.size() <= 140
               && data.preview == getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text)
             || (getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text.size() > 140
               && data.preview == getAfter(/databases/$(database)/documents/comments/$(data.commentId)).data.text[0:140]))
           && exists(/databases/$(database)/documents/posts/$(data.postId))
-          && get(/databases/$(database)/documents/posts/$(data.postId)).data.authorId == data.recipientId);
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.authorId == data.recipientId
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.groupId == data.groupId
+          && get(/databases/$(database)/documents/posts/$(data.postId)).data.groupName == data.groupName);
     }
 
     match /users/{uid} {
-      allow get, list: if isAuthenticated();
+      allow get: if isAuthenticated();
+      allow list: if false;
       allow create: if isOwner(uid)
         && isValidUser(request.resource.data)
         && request.resource.data.uid == uid
@@ -270,84 +399,207 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    match /groups/{groupId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.visibility == 'open'
+          || request.auth.uid in resource.data.memberIds);
+
+      allow create: if isAuthenticated()
+        && hasProfile()
+        && isValidGroup(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.memberIds == [request.auth.uid]
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode))
+        && getAfter(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode)).data.groupId == groupId;
+
+      allow update: if isAuthenticated()
+        && isValidGroup(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'visibility', 'createdAt'])
+        && (
+          // 1. Dono do grupo: edita nome/descrição/cor, gera novo link de convite, ou remove membros (sem injetar terceiros).
+          (resource.data.ownerId == request.auth.uid
+            && request.resource.data.memberIds.toSet().difference(resource.data.memberIds.toSet()).size() == 0
+            && (request.resource.data.inviteCode == resource.data.inviteCode
+              || (existsAfter(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode))
+                && getAfter(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode)).data.groupId == groupId)))
+          // 2. Auto-entrada (grupo aberto, convite por e-mail consumido atomicamente, ou prova fresca de link de convite ativo).
+          || (request.auth.uid != resource.data.ownerId
+            && hasProfile()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds'])
+            && !(request.auth.uid in resource.data.memberIds)
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
+            && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().union([request.auth.uid].toSet())
+            && (resource.data.visibility == 'open'
+              || (hasVerifiedEmail()
+                && exists(/databases/$(database)/documents/groupEmailInvites/$(groupId + '_' + callerEmailLower()))
+                && !existsAfter(/databases/$(database)/documents/groupEmailInvites/$(groupId + '_' + callerEmailLower())))
+              || (exists(/databases/$(database)/documents/groupInvites/$(resource.data.inviteCode))
+                && get(/databases/$(database)/documents/groupInvites/$(resource.data.inviteCode)).data.active == true
+                && existsAfter(/databases/$(database)/documents/groupJoins/$(groupId + '_' + request.auth.uid))
+                && getAfter(/databases/$(database)/documents/groupJoins/$(groupId + '_' + request.auth.uid)).data.inviteCode == resource.data.inviteCode
+                && getAfter(/databases/$(database)/documents/groupJoins/$(groupId + '_' + request.auth.uid)).data.createdAt == request.time)))
+          // 3. Auto-saída de membro não-dono.
+          || (request.auth.uid != resource.data.ownerId
+            && request.auth.uid in resource.data.memberIds
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds'])
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1
+            && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().difference([request.auth.uid].toSet()))
+        );
+
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /groupEmailInvites/{inviteId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.invitedBy == request.auth.uid
+          || (hasVerifiedEmail() && callerEmailLower() == resource.data.email));
+      allow create: if isAuthenticated()
+        && isValidGroupEmailInvite(request.resource.data)
+        && inviteId == request.resource.data.groupId + '_' + request.resource.data.email
+        && request.resource.data.invitedBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && isGroupOwner(request.resource.data.groupId)
+        && matchesGroupMeta(request.resource.data.groupId, request.resource.data.groupName, request.resource.data.groupColor, request.resource.data.visibility);
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && (resource.data.invitedBy == request.auth.uid
+          || (hasVerifiedEmail() && callerEmailLower() == resource.data.email));
+    }
+
+    match /groupInvites/{inviteCode} {
+      allow get: if isAuthenticated();
+      allow list: if isAuthenticated()
+        && resource.data.createdBy == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidGroupInvite(request.resource.data)
+        && request.resource.data.code == inviteCode
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.active == true
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId))
+        && getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId)).data.ownerId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId)).data.inviteCode == inviteCode
+        && getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId)).data.visibility == request.resource.data.visibility;
+      allow update: if isAuthenticated()
+        && resource.data.createdBy == request.auth.uid
+        && isValidGroupInvite(request.resource.data)
+        && areImmutableFieldsUnchanged(['code', 'groupId', 'visibility', 'createdBy', 'createdAt']);
+      allow delete: if isAuthenticated()
+        && resource.data.createdBy == request.auth.uid;
+    }
+
+    match /groupJoins/{joinId} {
+      allow get, list: if isAuthenticated()
+        && resource.data.uid == request.auth.uid;
+      allow create: if isAuthenticated()
+        && hasProfile()
+        && isValidGroupJoin(request.resource.data)
+        && joinId == request.resource.data.groupId + '_' + request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && exists(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode))
+        && get(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode)).data.groupId == request.resource.data.groupId
+        && get(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode)).data.active == true;
+      allow update: if isAuthenticated()
+        && hasProfile()
+        && resource.data.uid == request.auth.uid
+        && isValidGroupJoin(request.resource.data)
+        && areImmutableFieldsUnchanged(['groupId', 'uid'])
+        && joinId == request.resource.data.groupId + '_' + request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && exists(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode))
+        && get(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode)).data.groupId == request.resource.data.groupId
+        && get(/databases/$(database)/documents/groupInvites/$(request.resource.data.inviteCode)).data.active == true;
+      allow delete: if isAuthenticated()
+        && resource.data.uid == request.auth.uid;
+    }
+
     match /posts/{postId} {
-      allow get, list: if isAuthenticated();
+      allow get, list: if isAuthenticated()
+        && canReadGroup(resource.data.groupId, resource.data.groupVisibility);
       allow create: if isAuthenticated()
         && isValidPost(request.resource.data)
         && request.resource.data.authorId == request.auth.uid
         && request.resource.data.createdAt == request.time
-        && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto);
+        && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto)
+        && isGroupMember(request.resource.data.groupId)
+        && matchesGroupMeta(request.resource.data.groupId, request.resource.data.groupName, request.resource.data.groupColor, request.resource.data.groupVisibility);
       allow update: if isAuthenticated()
         && resource.data.authorId == request.auth.uid
         && isValidPost(request.resource.data)
         && areImmutableFieldsUnchanged([
+          'groupId', 'groupName', 'groupColor', 'groupVisibility',
           'authorId', 'authorHandle', 'authorName', 'authorPhoto',
           'mediaType', 'mediaProvider', 'mediaRef', 'mediaMime', 'mediaSize', 'mediaDuration',
           'image', 'aura', 'filter', 'createdAt'
         ]);
       allow delete: if isAuthenticated()
-        && resource.data.authorId == request.auth.uid;
+        && (resource.data.authorId == request.auth.uid
+          || isGroupOwner(resource.data.groupId));
     }
 
     match /sparks/{sparkId} {
-      allow get, list: if isAuthenticated();
+      allow get: if isAuthenticated()
+        && ((resource == null
+            && sparkId.size() > request.auth.uid.size() + 1
+            && sparkId[sparkId.size() - request.auth.uid.size() - 1 : sparkId.size()] == '_' + request.auth.uid)
+          || (resource != null && canReadGroup(resource.data.groupId, resource.data.groupVisibility)));
+      allow list: if isAuthenticated()
+        && canReadGroup(resource.data.groupId, resource.data.groupVisibility);
       allow create: if isAuthenticated()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && hasProfile()
         && isValidSpark(request.resource.data)
         && request.resource.data.userId == request.auth.uid
         && sparkId == request.resource.data.postId + '_' + request.auth.uid
         && request.resource.data.createdAt == request.time
         && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
-        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.authorId == request.resource.data.postAuthorId;
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.authorId == request.resource.data.postAuthorId
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.groupId == request.resource.data.groupId
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.groupVisibility == request.resource.data.groupVisibility
+        && canReadGroup(request.resource.data.groupId, request.resource.data.groupVisibility);
       allow update: if false;
       allow delete: if isAuthenticated()
         && resource.data.userId == request.auth.uid;
     }
 
     match /comments/{commentId} {
-      allow get, list: if isAuthenticated();
+      allow get, list: if isAuthenticated()
+        && canReadGroup(resource.data.groupId, resource.data.groupVisibility);
       allow create: if isAuthenticated()
         && isValidComment(request.resource.data)
         && request.resource.data.authorId == request.auth.uid
         && request.resource.data.createdAt == request.time
         && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto)
-        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId));
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.groupId == request.resource.data.groupId
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.groupVisibility == request.resource.data.groupVisibility
+        && canReadGroup(request.resource.data.groupId, request.resource.data.groupVisibility);
       allow update: if false;
       allow delete: if isAuthenticated()
         && (resource.data.authorId == request.auth.uid
+          || isGroupOwner(resource.data.groupId)
           || (exists(/databases/$(database)/documents/posts/$(resource.data.postId))
             && get(/databases/$(database)/documents/posts/$(resource.data.postId)).data.authorId == request.auth.uid));
     }
 
-    match /follows/{followId} {
-      allow get, list: if isAuthenticated();
-      allow create: if isAuthenticated()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && isValidFollow(request.resource.data)
-        && request.resource.data.followerId == request.auth.uid
-        && followId == request.auth.uid + '_' + request.resource.data.followingId
-        && request.resource.data.createdAt == request.time
-        && exists(/databases/$(database)/documents/users/$(request.resource.data.followingId));
-      allow update: if false;
-      allow delete: if isAuthenticated()
-        && resource.data.followerId == request.auth.uid;
-    }
-
     match /ecos/{ecoId} {
-      allow get: if isAuthenticated()
+      allow get, list: if isAuthenticated()
+        && canReadGroup(resource.data.groupId, resource.data.groupVisibility)
         && (resource.data.authorId == request.auth.uid
           || resource.data.createdAt > request.time - duration.value(24, 'h'));
-      allow list: if isAuthenticated()
-        && (resource.data.authorId == request.auth.uid
-          || resource.data.createdAt > request.time - duration.value(25, 'h'));
       allow create: if isAuthenticated()
         && isValidEco(request.resource.data)
         && request.resource.data.authorId == request.auth.uid
         && request.resource.data.createdAt == request.time
-        && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto);
+        && matchesOwnProfile(request.resource.data.authorHandle, request.resource.data.authorName, request.resource.data.authorPhoto)
+        && isGroupMember(request.resource.data.groupId)
+        && matchesGroupMeta(request.resource.data.groupId, request.resource.data.groupName, request.resource.data.groupColor, request.resource.data.groupVisibility);
       allow update: if false;
       allow delete: if isAuthenticated()
-        && resource.data.authorId == request.auth.uid;
+        && (resource.data.authorId == request.auth.uid
+          || isGroupOwner(resource.data.groupId));
     }
 
     match /notifications/{notificationId} {

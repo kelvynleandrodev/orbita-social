@@ -2,7 +2,7 @@
   "entities": {
     "User": {
       "title": "User",
-      "description": "Public profile of a person on Órbita.",
+      "description": "Public non-PII profile of a person on Órbita.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
@@ -23,11 +23,74 @@
       },
       "required": ["uid"]
     },
-    "Post": {
-      "title": "Post",
-      "description": "A published photo or video moment with denormalized author fields, lightweight preview/poster, extracted aura color, and pluggable external media reference.",
+    "Group": {
+      "title": "Group",
+      "description": "A friend group ('órbita') — open or private — where members share memories.",
       "type": "object",
       "properties": {
+        "name": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 200 },
+        "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "visibility": { "type": "string", "pattern": "^(open|private)$" },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "memberIds": { "type": "array", "maxItems": 200 },
+        "inviteCode": { "type": "string", "pattern": "^[a-z0-9]{12,24}$" },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["name", "description", "color", "visibility", "ownerId", "memberIds", "inviteCode", "createdAt"]
+    },
+    "GroupEmailInvite": {
+      "title": "GroupEmailInvite",
+      "description": "Private per-email group invitation keyed by {groupId}_{email}, readable only by owner and verified invitee.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 40 },
+        "groupColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "visibility": { "type": "string", "pattern": "^(open|private)$" },
+        "email": { "type": "string", "maxLength": 254 },
+        "invitedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["groupId", "groupName", "groupColor", "visibility", "email", "invitedBy", "createdAt"]
+    },
+    "GroupInvite": {
+      "title": "GroupInvite",
+      "description": "Unguessable invite link token allowing invited friends to preview and join a group.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z0-9]{12,24}$" },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 40 },
+        "groupColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "visibility": { "type": "string", "pattern": "^(open|private)$" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["code", "groupId", "groupName", "groupColor", "visibility", "createdBy", "active", "createdAt"]
+    },
+    "GroupJoin": {
+      "title": "GroupJoin",
+      "description": "Proof document keyed by {groupId}_{uid} created atomically when joining a private group via invite code.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "inviteCode": { "type": "string", "pattern": "^[a-z0-9]{12,24}$" },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["groupId", "uid", "inviteCode", "createdAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "A published photo or video memory belonging to a specific friend group.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 40 },
+        "groupColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "groupVisibility": { "type": "string", "pattern": "^(open|private)$" },
         "authorId": { "type": "string", "maxLength": 128 },
         "authorHandle": { "type": "string", "maxLength": 20, "pattern": "^[a-z0-9_.]{3,20}$" },
         "authorName": { "type": "string", "maxLength": 40 },
@@ -45,6 +108,7 @@
         "createdAt": { "type": "timestamp" }
       },
       "required": [
+        "groupId", "groupName", "groupColor", "groupVisibility",
         "authorId", "authorHandle", "authorName", "authorPhoto",
         "mediaType", "mediaProvider", "mediaRef", "mediaMime", "mediaSize", "mediaDuration",
         "image", "caption", "aura", "filter", "createdAt"
@@ -52,22 +116,26 @@
     },
     "Spark": {
       "title": "Spark",
-      "description": "A like ('faísca') on a post. Document ID is {postId}_{userId} to enforce at most one spark per user per post.",
+      "description": "A like ('faísca') on a group post. Document ID is {postId}_{userId}.",
       "type": "object",
       "properties": {
         "postId": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupVisibility": { "type": "string", "pattern": "^(open|private)$" },
         "userId": { "type": "string", "maxLength": 128 },
         "postAuthorId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "timestamp" }
       },
-      "required": ["postId", "userId", "postAuthorId", "createdAt"]
+      "required": ["postId", "groupId", "groupVisibility", "userId", "postAuthorId", "createdAt"]
     },
     "Comment": {
       "title": "Comment",
-      "description": "A comment on a post, streamed live to viewers.",
+      "description": "A live comment on a group post.",
       "type": "object",
       "properties": {
         "postId": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupVisibility": { "type": "string", "pattern": "^(open|private)$" },
         "authorId": { "type": "string", "maxLength": 128 },
         "authorHandle": { "type": "string", "maxLength": 20, "pattern": "^[a-z0-9_.]{3,20}$" },
         "authorName": { "type": "string", "maxLength": 40 },
@@ -75,24 +143,17 @@
         "text": { "type": "string", "maxLength": 500 },
         "createdAt": { "type": "timestamp" }
       },
-      "required": ["postId", "authorId", "authorHandle", "authorName", "authorPhoto", "text", "createdAt"]
-    },
-    "Follow": {
-      "title": "Follow",
-      "description": "Directed social-graph edge followerId -> followingId. Document ID is {followerId}_{followingId}.",
-      "type": "object",
-      "properties": {
-        "followerId": { "type": "string", "maxLength": 128 },
-        "followingId": { "type": "string", "maxLength": 128 },
-        "createdAt": { "type": "timestamp" }
-      },
-      "required": ["followerId", "followingId", "createdAt"]
+      "required": ["postId", "groupId", "groupVisibility", "authorId", "authorHandle", "authorName", "authorPhoto", "text", "createdAt"]
     },
     "Eco": {
       "title": "Eco",
-      "description": "Ephemeral 24-hour vertical photo or video.",
+      "description": "Ephemeral 24-hour vertical photo or video shared to a group.",
       "type": "object",
       "properties": {
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 40 },
+        "groupColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "groupVisibility": { "type": "string", "pattern": "^(open|private)$" },
         "authorId": { "type": "string", "maxLength": 128 },
         "authorHandle": { "type": "string", "maxLength": 20, "pattern": "^[a-z0-9_.]{3,20}$" },
         "authorName": { "type": "string", "maxLength": 40 },
@@ -110,6 +171,7 @@
         "createdAt": { "type": "timestamp" }
       },
       "required": [
+        "groupId", "groupName", "groupColor", "groupVisibility",
         "authorId", "authorHandle", "authorName", "authorPhoto",
         "mediaType", "mediaProvider", "mediaRef", "mediaMime", "mediaSize", "mediaDuration",
         "image", "text", "aura", "filter", "createdAt"
@@ -117,7 +179,7 @@
     },
     "Notification": {
       "title": "Notification",
-      "description": "Private signal delivered to recipientId when someone sparks, comments, or follows.",
+      "description": "Private signal delivered to recipientId for sparks, comments, or new group members.",
       "type": "object",
       "properties": {
         "recipientId": { "type": "string", "maxLength": 128 },
@@ -125,24 +187,32 @@
         "actorHandle": { "type": "string", "maxLength": 20, "pattern": "^[a-z0-9_.]{3,20}$" },
         "actorName": { "type": "string", "maxLength": 40 },
         "actorPhoto": { "type": "string", "maxLength": 500 },
-        "type": { "type": "string", "pattern": "^(spark|comment|follow)$" },
+        "type": { "type": "string", "pattern": "^(spark|comment|join)$" },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 40 },
         "postId": { "type": "string", "maxLength": 128 },
         "commentId": { "type": "string", "maxLength": 128 },
         "preview": { "type": "string", "maxLength": 140 },
         "read": { "type": "boolean" },
         "createdAt": { "type": "timestamp" }
       },
-      "required": ["recipientId", "actorId", "actorHandle", "actorName", "actorPhoto", "type", "postId", "commentId", "preview", "read", "createdAt"]
+      "required": [
+        "recipientId", "actorId", "actorHandle", "actorName", "actorPhoto",
+        "type", "groupId", "groupName", "postId", "commentId", "preview", "read", "createdAt"
+      ]
     }
   },
   "firestore": {
-    "/users/{uid}": { "schema": "User", "description": "Public user profiles keyed by Firebase Auth UID." },
+    "/users/{uid}": { "schema": "User", "description": "Public non-PII user profiles keyed by Firebase Auth UID." },
     "/handles/{handle}": { "schema": "Handle", "description": "Unique username lookup table." },
-    "/posts/{postId}": { "schema": "Post", "description": "Published photo & video moments." },
-    "/sparks/{sparkId}": { "schema": "Spark", "description": "Likes keyed by {postId}_{userId}." },
-    "/comments/{commentId}": { "schema": "Comment", "description": "Comments on posts." },
-    "/follows/{followId}": { "schema": "Follow", "description": "Directed follow edges keyed by {followerId}_{followingId}." },
-    "/ecos/{ecoId}": { "schema": "Eco", "description": "24-hour ephemeral photos & videos." },
+    "/groups/{groupId}": { "schema": "Group", "description": "Open and private friend groups." },
+    "/groupEmailInvites/{inviteId}": { "schema": "GroupEmailInvite", "description": "Private per-email group invitations keyed by {groupId}_{email}." },
+    "/groupInvites/{inviteCode}": { "schema": "GroupInvite", "description": "Unguessable invite links for groups." },
+    "/groupJoins/{joinId}": { "schema": "GroupJoin", "description": "Atomic invite-join proof documents." },
+    "/posts/{postId}": { "schema": "Post", "description": "Published photo & video memories scoped to a group." },
+    "/sparks/{sparkId}": { "schema": "Spark", "description": "Likes keyed by {postId}_{userId}, scoped to the post's group." },
+    "/comments/{commentId}": { "schema": "Comment", "description": "Live comments scoped to the post's group." },
+    "/ecos/{ecoId}": { "schema": "Eco", "description": "24-hour ephemeral photos & videos scoped to a group." },
     "/notifications/{notificationId}": { "schema": "Notification", "description": "Private user notifications readable only by recipientId." }
   }
 }

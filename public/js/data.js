@@ -1,6 +1,4 @@
-// Camada de dados da Órbita.
-// Cada função aqui representa uma operação "de produto" (publicar, seguir,
-// soltar faísca...) traduzida em leituras e escritas no Firestore.
+// Camada de dados da Órbita — Arquitetura por Grupos de Amigos (Abertos & Privados).
 import { db, fs, OperationType } from './firebase.js';
 import { traced, logOp } from './trace.js';
 
@@ -21,13 +19,48 @@ const {
   getCountFromServer,
   onSnapshot,
   Timestamp,
+  arrayUnion,
+  arrayRemove,
 } = fs;
 
 const snapDocs = (snap) => snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 const one = (snap) => (snap.exists() ? { id: snap.id, ...snap.data() } : null);
+const byNewest = (a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
 
 export const HANDLE_RE = /^[a-z0-9_.]{3,20}$/;
-export const LIMITS = { caption: 2200, comment: 500, bio: 160, name: 40, ecoText: 120, image: 700000 };
+export const INVITE_CODE_RE = /^[a-z0-9]{12,24}$/;
+export const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+
+export const LIMITS = {
+  caption: 2200,
+  comment: 500,
+  bio: 160,
+  name: 40,
+  ecoText: 120,
+  image: 700000,
+  groupName: 40,
+  groupDesc: 200,
+};
+
+export const GROUP_COLORS = [
+  { hex: '#d95d39', label: 'Terracota' },
+  { hex: '#2a6a8c', label: 'Atlântico' },
+  { hex: '#2d7a4f', label: 'Sálvia' },
+  { hex: '#b67d22', label: 'Âmbar' },
+  { hex: '#9e3f5b', label: 'Vinho' },
+  { hex: '#525b88', label: 'Índigo' },
+  { hex: '#6c584c', label: 'Café' },
+  { hex: '#3d6b66', label: 'Pinho' },
+];
+
+export function generateInviteCode(length = 16) {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < length; i++) out += alphabet[bytes[i] % alphabet.length];
+  return out;
+}
 
 // ---------- Perfis ----------
 
@@ -107,21 +140,311 @@ export function updateProfile(uid, { displayName, bio }) {
   );
 }
 
-export function listNewUsers(n = 8) {
+export async function getProfilesByIds(uids) {
+  const unique = [...new Set((uids || []).filter(Boolean))].slice(0, 40);
+  const docs = await Promise.all(unique.map((uid) => getProfile(uid).catch(() => null)));
+  return docs.filter(Boolean);
+}
+
+// ---------- Grupos de Amigos (Abertos & Privados) ----------
+
+export function createGroup(profile, { name, description = '', color = '#d95d39', visibility = 'private' }) {
+  const groupRef = doc(collection(db, 'groups'));
+  const inviteCode = generateInviteCode(16);
+  return traced(
+    {
+      kind: 'write',
+      op: OperationType.WRITE,
+      label: `Criar grupo (${visibility === 'open' ? 'aberto' : 'privado'})`,
+      path: `groups/${groupRef.id} + groupInvites/${inviteCode}`,
+      detail: 'lote atômico: cria o grupo e gera o link de convite juntos',
+    },
+    async () => {
+      const batch = writeBatch(db);
+      batch.set(groupRef, {
+        name,
+        description,
+        color,
+        visibility,
+        ownerId: profile.uid,
+        memberIds: [profile.uid],
+        inviteCode,
+        createdAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'groupInvites', inviteCode), {
+        code: inviteCode,
+        groupId: groupRef.id,
+        groupName: name,
+        groupColor: color,
+        visibility,
+        createdBy: profile.uid,
+        active: true,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      return { id: groupRef.id, inviteCode };
+    }
+  );
+}
+
+export function getGroup(groupId) {
+  return traced(
+    { kind: 'read', op: OperationType.GET, label: 'Abrir grupo', path: `groups/${groupId}`, countDocs: (r) => (r ? 1 : 0) },
+    async () => one(await getDoc(doc(db, 'groups', groupId)))
+  );
+}
+
+export function listenMyGroups(uid, onData, onError) {
+  logOp({ kind: 'listen', label: 'Ouvir meus grupos ao vivo', path: 'groups', detail: 'onde memberIds contém eu', ok: true });
+  return onSnapshot(
+    query(collection(db, 'groups'), where('memberIds', 'array-contains', uid), limit(60)),
+    (snap) => {
+      logOp({ kind: 'push', label: 'Meus grupos atualizados', path: 'groups', detail: `${snap.docs.length} grupo(s)`, docs: snap.docChanges().length, ok: true });
+      onData(snapDocs(snap).sort(byNewest));
+    },
+    (err) => {
+      logOp({ kind: 'listen', label: 'Erro ao ouvir grupos', path: 'groups', ok: false, error: err.message });
+      onError?.(err);
+    }
+  );
+}
+
+export function listenEmailInvites(email, onData, onError) {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) {
+    onData([]);
+    return () => {};
+  }
+  logOp({ kind: 'listen', label: 'Ouvir convites de grupos', path: 'groupEmailInvites', detail: 'onde email == meu e-mail verificado', ok: true });
+  return onSnapshot(
+    query(collection(db, 'groupEmailInvites'), where('email', '==', clean), limit(30)),
+    (snap) => onData(snapDocs(snap).sort(byNewest)),
+    (err) => onError?.(err)
+  );
+}
+
+export function listGroupEmailInvites(ownerUid, groupId) {
+  return traced(
+    { kind: 'read', op: OperationType.LIST, label: 'Convites pendentes do grupo', path: 'groupEmailInvites', countDocs: (r) => r.length },
+    async () =>
+      snapDocs(await getDocs(query(collection(db, 'groupEmailInvites'), where('invitedBy', '==', ownerUid), limit(100)))).filter(
+        (inv) => inv.groupId === groupId
+      )
+  );
+}
+
+export function listOpenGroups(n = 30) {
   return traced(
     {
       kind: 'read',
       op: OperationType.LIST,
-      label: 'Pessoas novas',
-      path: 'users',
-      detail: `ordenar por data de entrada, limite ${n}`,
+      label: 'Listar grupos abertos',
+      path: 'groups',
+      detail: `onde visibility == 'open', mais recentes primeiro, limite ${n}`,
       countDocs: (r) => r.length,
     },
-    async () => snapDocs(await getDocs(query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(n))))
+    async () =>
+      snapDocs(await getDocs(query(collection(db, 'groups'), where('visibility', '==', 'open'), orderBy('createdAt', 'desc'), limit(n))))
   );
 }
 
-// ---------- Momentos (posts) ----------
+export function updateGroup(group, { name, description, color }) {
+  return traced(
+    {
+      kind: 'write',
+      op: OperationType.WRITE,
+      label: 'Editar grupo',
+      path: `groups/${group.id}`,
+      detail: 'atualiza o grupo e a prévia do link de convite juntos',
+    },
+    async () => {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'groups', group.id), { name, description, color });
+      if (group.inviteCode) {
+        batch.update(doc(db, 'groupInvites', group.inviteCode), { groupName: name, groupColor: color });
+      }
+      await batch.commit();
+    }
+  );
+}
+
+export const emailInviteId = (groupId, email) => `${groupId}_${email.trim().toLowerCase()}`;
+
+export function inviteEmailToGroup(group, ownerUid, email) {
+  const clean = email.trim().toLowerCase();
+  const id = emailInviteId(group.id, clean);
+  return traced(
+    { kind: 'write', op: OperationType.CREATE, label: 'Convidar por e-mail', path: `groupEmailInvites/${id}`, detail: clean },
+    () =>
+      setDoc(doc(db, 'groupEmailInvites', id), {
+        groupId: group.id,
+        groupName: group.name,
+        groupColor: group.color,
+        visibility: group.visibility,
+        email: clean,
+        invitedBy: ownerUid,
+        createdAt: serverTimestamp(),
+      })
+  );
+}
+
+export function revokeEmailInvite(groupId, email) {
+  const id = emailInviteId(groupId, email);
+  return traced(
+    { kind: 'write', op: OperationType.DELETE, label: 'Cancelar convite por e-mail', path: `groupEmailInvites/${id}` },
+    () => deleteDoc(doc(db, 'groupEmailInvites', id))
+  );
+}
+
+/** Aceita convite por e-mail em lote atômico: consome o convite e entra no grupo juntos. */
+export async function acceptEmailInvite(profile, invite) {
+  await traced(
+    {
+      kind: 'write',
+      op: OperationType.WRITE,
+      label: `Aceitar convite · ${invite.groupName}`,
+      path: `groupEmailInvites/${invite.id} + groups/${invite.groupId}`,
+      detail: 'lote atômico: consome o convite privado e entra no grupo',
+    },
+    async () => {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'groupEmailInvites', invite.id));
+      batch.update(doc(db, 'groups', invite.groupId), { memberIds: arrayUnion(profile.uid) });
+      await batch.commit();
+    }
+  );
+  if (invite.invitedBy && invite.invitedBy !== profile.uid) {
+    notifyOnce(`join_${invite.groupId}_${profile.uid}`, profile, {
+      recipientId: invite.invitedBy,
+      type: 'join',
+      groupId: invite.groupId,
+      groupName: invite.groupName,
+    });
+  }
+}
+
+export function rotateGroupInvite(group, ownerUid) {
+  const newCode = generateInviteCode(16);
+  return traced(
+    {
+      kind: 'write',
+      op: OperationType.WRITE,
+      label: 'Gerar novo link de convite',
+      path: `groups/${group.id} + groupInvites/${newCode}`,
+      detail: 'revoga o link anterior e cria um novo código aleatório',
+    },
+    async () => {
+      const batch = writeBatch(db);
+      if (group.inviteCode) batch.delete(doc(db, 'groupInvites', group.inviteCode));
+      batch.set(doc(db, 'groupInvites', newCode), {
+        code: newCode,
+        groupId: group.id,
+        groupName: group.name,
+        groupColor: group.color,
+        visibility: group.visibility,
+        createdBy: ownerUid,
+        active: true,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'groups', group.id), { inviteCode: newCode });
+      await batch.commit();
+      return newCode;
+    }
+  );
+}
+
+export function getGroupInvite(code) {
+  const clean = (code || '').trim().toLowerCase();
+  return traced(
+    { kind: 'read', op: OperationType.GET, label: 'Validar link de convite', path: `groupInvites/${clean}`, countDocs: (r) => (r ? 1 : 0) },
+    async () => one(await getDoc(doc(db, 'groupInvites', clean)))
+  );
+}
+
+/** Entrar em grupo aberto ou por convite de e-mail direto. */
+export async function joinGroupDirect(profile, group) {
+  await traced(
+    {
+      kind: 'write',
+      op: OperationType.UPDATE,
+      label: `Entrar no grupo ${group.name}`,
+      path: `groups/${group.id}`,
+      detail: 'adiciona meu uid à lista memberIds (conjunto único)',
+    },
+    () => updateDoc(doc(db, 'groups', group.id), { memberIds: arrayUnion(profile.uid) })
+  );
+  if (group.ownerId !== profile.uid) {
+    notifyOnce(`join_${group.id}_${profile.uid}`, profile, {
+      recipientId: group.ownerId,
+      type: 'join',
+      groupId: group.id,
+      groupName: group.name,
+    });
+  }
+}
+
+/** Entrar em grupo (aberto ou privado) usando o link de convite com prova atômica. */
+export async function joinGroupWithInvite(profile, invite) {
+  const joinId = `${invite.groupId}_${profile.uid}`;
+  await traced(
+    {
+      kind: 'write',
+      op: OperationType.WRITE,
+      label: `Aceitar convite · ${invite.groupName}`,
+      path: `groupJoins/${joinId} + groups/${invite.groupId}`,
+      detail: 'lote atômico: prova o código de convite e adiciona você ao grupo',
+    },
+    async () => {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'groupJoins', joinId), {
+        groupId: invite.groupId,
+        uid: profile.uid,
+        inviteCode: invite.code,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'groups', invite.groupId), {
+        memberIds: arrayUnion(profile.uid),
+      });
+      await batch.commit();
+    }
+  );
+  if (invite.createdBy && invite.createdBy !== profile.uid) {
+    notifyOnce(`join_${invite.groupId}_${profile.uid}`, profile, {
+      recipientId: invite.createdBy,
+      type: 'join',
+      groupId: invite.groupId,
+      groupName: invite.groupName,
+    });
+  }
+}
+
+export function leaveGroup(uid, groupId) {
+  return traced(
+    { kind: 'write', op: OperationType.UPDATE, label: 'Sair do grupo', path: `groups/${groupId}` },
+    () => updateDoc(doc(db, 'groups', groupId), { memberIds: arrayRemove(uid) })
+  );
+}
+
+export function removeMember(groupId, targetUid) {
+  return traced(
+    { kind: 'write', op: OperationType.UPDATE, label: 'Remover membro', path: `groups/${groupId}` },
+    () => updateDoc(doc(db, 'groups', groupId), { memberIds: arrayRemove(targetUid) })
+  );
+}
+
+export function deleteGroup(group) {
+  return traced(
+    { kind: 'write', op: OperationType.DELETE, label: 'Apagar grupo', path: `groups/${group.id}` },
+    async () => {
+      const batch = writeBatch(db);
+      if (group.inviteCode) batch.delete(doc(db, 'groupInvites', group.inviteCode));
+      batch.delete(doc(db, 'groups', group.id));
+      await batch.commit();
+    }
+  );
+}
+
+// ---------- Momentos (posts dentro de grupos) ----------
 
 function authorFields(profile) {
   return {
@@ -129,6 +452,15 @@ function authorFields(profile) {
     authorHandle: profile.handle,
     authorName: profile.displayName,
     authorPhoto: profile.photoURL || '',
+  };
+}
+
+function groupFields(group) {
+  return {
+    groupId: group.id,
+    groupName: group.name,
+    groupColor: group.color,
+    groupVisibility: group.visibility,
   };
 }
 
@@ -152,6 +484,7 @@ function mediaFields({
 
 export function createPost(
   profile,
+  group,
   { image, caption, aura, filter, mediaType = 'image', mediaProvider = 'inline', mediaRef = '', mediaMime = '', mediaSize = 0, mediaDuration = 0 }
 ) {
   const ref = doc(collection(db, 'posts'));
@@ -160,15 +493,16 @@ export function createPost(
     {
       kind: 'write',
       op: OperationType.CREATE,
-      label: media.mediaType === 'video' ? 'Publicar vídeo' : 'Publicar momento',
+      label: `Publicar em ${group.name}`,
       path: `posts/${ref.id}`,
       detail:
         media.mediaProvider === 'gdrive'
-          ? `miniatura ${(image.length / 1024).toFixed(0)} KB + referência no Drive (${media.mediaRef.slice(0, 10)}…)`
-          : `imagem ${(image.length / 1024).toFixed(0)} KB + dados do autor copiados (desnormalização)`,
+          ? `grupo ${group.visibility} · capa ${(image.length / 1024).toFixed(0)} KB + Drive (${media.mediaRef.slice(0, 10)}…)`
+          : `grupo ${group.visibility} · imagem ${(image.length / 1024).toFixed(0)} KB`,
     },
     async () => {
       await setDoc(ref, {
+        ...groupFields(group),
         ...authorFields(profile),
         ...media,
         image,
@@ -189,19 +523,24 @@ export function updateCaption(postId, caption) {
   );
 }
 
-/** Apaga o momento e limpa seus comentários antes (enquanto a regra de autoria do post ainda consegue verificar o dono). */
-export function deletePost(postId) {
+export function deletePost(post) {
+  const postId = typeof post === 'string' ? post : post.id;
+  const groupId = typeof post === 'string' ? '' : post.groupId;
   return traced(
     { kind: 'write', op: OperationType.DELETE, label: 'Apagar momento', path: `posts/${postId}` },
     async () => {
-      try {
-        const snap = await getDocs(query(collection(db, 'comments'), where('postId', '==', postId), limit(400)));
-        if (!snap.empty) {
-          const batch = writeBatch(db);
-          snap.docs.forEach((d) => batch.delete(d.ref));
-          await batch.commit();
-        }
-      } catch {}
+      if (groupId) {
+        try {
+          const snap = await getDocs(
+            query(collection(db, 'comments'), where('groupId', '==', groupId), where('postId', '==', postId), limit(400))
+          );
+          if (!snap.empty) {
+            const batch = writeBatch(db);
+            snap.docs.forEach((d) => batch.delete(d.ref));
+            await batch.commit();
+          }
+        } catch {}
+      }
       await deleteDoc(doc(db, 'posts', postId));
     }
   );
@@ -214,102 +553,127 @@ export function getPost(postId) {
   );
 }
 
-export function explorePosts(n = 60) {
+export function exploreOpenPosts(n = 60) {
   return traced(
     {
       kind: 'read',
       op: OperationType.LIST,
-      label: 'Explorar',
+      label: 'Explorar grupos abertos',
       path: 'posts',
-      detail: `todos os momentos, mais recentes primeiro, limite ${n}`,
-      countDocs: (r) => r.length,
-    },
-    async () => snapDocs(await getDocs(query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(n))))
-  );
-}
-
-const byNewest = (a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
-
-export function userPosts(uid, n = 60) {
-  return traced(
-    {
-      kind: 'read',
-      op: OperationType.LIST,
-      label: 'Momentos do perfil',
-      path: 'posts',
-      detail: `onde autor == ${uid.slice(0, 6)}…, mais recentes primeiro`,
+      detail: `onde groupVisibility == 'open', mais recentes primeiro, limite ${n}`,
       countDocs: (r) => r.length,
     },
     async () =>
-      snapDocs(await getDocs(query(collection(db, 'posts'), where('authorId', '==', uid), orderBy('createdAt', 'desc'), limit(n))))
+      snapDocs(await getDocs(query(collection(db, 'posts'), where('groupVisibility', '==', 'open'), orderBy('createdAt', 'desc'), limit(n))))
   );
 }
 
-export function countUserPosts(uid) {
+export function groupPosts(groupId, n = 60, groupLabel = '') {
   return traced(
-    { kind: 'read', op: OperationType.LIST, label: 'Contar momentos', path: 'posts', detail: 'agregação count() no servidor' },
-    async () => (await getCountFromServer(query(collection(db, 'posts'), where('authorId', '==', uid)))).data().count
+    {
+      kind: 'read',
+      op: OperationType.LIST,
+      label: groupLabel ? `Momentos · ${groupLabel}` : 'Momentos do grupo',
+      path: 'posts',
+      detail: `onde groupId == ${groupId.slice(0, 6)}…, mais recentes primeiro`,
+      countDocs: (r) => r.length,
+    },
+    async () =>
+      snapDocs(await getDocs(query(collection(db, 'posts'), where('groupId', '==', groupId), orderBy('createdAt', 'desc'), limit(n))))
   );
 }
-
-const chunk = (arr, size) => {
-  const out = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
-};
 
 /**
- * Feed "Órbita": modelo fan-out na LEITURA.
- * Buscamos os posts mais recentes de quem você segue usando índice composto
- * (authorId + createdAt desc), em grupos de até 30 autores por consulta, e mesclamos.
+ * Feed Unificado "Sua órbita": fan-out por grupo na LEITURA.
+ * Consulta cada grupo do qual você participa em paralelo (1 query segura por grupo,
+ * validada pelas regras do grupo privado/aberto) e mescla tudo em ordem cronológica.
  */
-export async function feedPosts(authorIds, n = 40) {
-  const uniqueIds = [...new Set((authorIds || []).filter(Boolean))];
-  if (!uniqueIds.length) return [];
-  const groups = chunk(uniqueIds, 30);
+export async function feedGroupsPosts(groups, n = 50) {
+  const unique = [...new Map((groups || []).map((g) => [g.id, g])).values()];
+  if (!unique.length) return [];
+  const perGroup = Math.max(12, Math.min(30, Math.ceil((n * 1.5) / unique.length)));
   const results = await Promise.all(
-    groups.map((ids, i) =>
-      traced(
-        {
-          kind: 'read',
-          op: OperationType.LIST,
-          label: `Montar feed (consulta ${i + 1}/${groups.length})`,
-          path: 'posts',
-          detail: `onde autor ∈ [${ids.length} perfis], mais recentes primeiro`,
-          countDocs: (r) => r.length,
-        },
-        async () =>
-          snapDocs(await getDocs(query(collection(db, 'posts'), where('authorId', 'in', ids), orderBy('createdAt', 'desc'), limit(n))))
-      )
-    )
+    unique.map((g) => groupPosts(g.id, perGroup, g.name).catch(() => []))
   );
   const t0 = performance.now();
-  const merged = results.flat().sort(byNewest).slice(0, n);
+  const seen = new Set();
+  const merged = results
+    .flat()
+    .filter((p) => (seen.has(p.id) ? false : (seen.add(p.id), true)))
+    .sort(byNewest)
+    .slice(0, n);
   logOp({
     kind: 'compute',
-    label: 'Mesclar e ordenar feed',
+    label: 'Mesclar feed dos seus grupos',
     path: 'no seu aparelho',
-    detail: `${results.flat().length} momentos → ${merged.length} mais recentes`,
+    detail: `${unique.length} grupo(s) → ${merged.length} momentos ordenados`,
     ms: Math.round(performance.now() - t0),
     ok: true,
   });
   return merged;
 }
 
+/** Momentos visíveis de um usuário: posts dele em grupos abertos + grupos privados que vocês compartilham. */
+export async function visibleUserPosts(targetUid, sharedPrivateGroups = []) {
+  const queries = [
+    traced(
+      {
+        kind: 'read',
+        op: OperationType.LIST,
+        label: 'Momentos públicos do perfil',
+        path: 'posts',
+        detail: `autor == ${targetUid.slice(0, 6)}… e grupo aberto`,
+        countDocs: (r) => r.length,
+      },
+      async () =>
+        snapDocs(
+          await getDocs(
+            query(collection(db, 'posts'), where('authorId', '==', targetUid), where('groupVisibility', '==', 'open'), limit(60))
+          )
+        )
+    ),
+    ...sharedPrivateGroups.map((g) =>
+      traced(
+        {
+          kind: 'read',
+          op: OperationType.LIST,
+          label: `Momentos no grupo ${g.name}`,
+          path: 'posts',
+          detail: `autor == ${targetUid.slice(0, 6)}… em grupo privado em comum`,
+          countDocs: (r) => r.length,
+        },
+        async () =>
+          snapDocs(
+            await getDocs(
+              query(collection(db, 'posts'), where('authorId', '==', targetUid), where('groupId', '==', g.id), limit(40))
+            )
+          )
+      ).catch(() => [])
+    ),
+  ];
+  const results = await Promise.all(queries);
+  const seen = new Set();
+  return results
+    .flat()
+    .filter((p) => (seen.has(p.id) ? false : (seen.add(p.id), true)))
+    .sort(byNewest);
+}
+
 // ---------- Faíscas (curtidas) ----------
 
 export const sparkId = (postId, uid) => `${postId}_${uid}`;
 
-export function countSparks(postId) {
+export function countSparks(post) {
   return traced(
     {
       kind: 'read',
       op: OperationType.LIST,
       label: 'Contar faíscas',
       path: 'sparks',
-      detail: 'agregação count() no servidor — não baixa os documentos',
+      detail: 'agregação count() no servidor',
     },
-    async () => (await getCountFromServer(query(collection(db, 'sparks'), where('postId', '==', postId)))).data().count
+    async () =>
+      (await getCountFromServer(query(collection(db, 'sparks'), where('groupId', '==', post.groupId), where('postId', '==', post.id)))).data().count
   );
 }
 
@@ -340,36 +704,45 @@ export async function setSpark(post, profile, on) {
     () =>
       setDoc(doc(db, 'sparks', id), {
         postId: post.id,
+        groupId: post.groupId,
+        groupVisibility: post.groupVisibility,
         userId: profile.uid,
         postAuthorId: post.authorId,
         createdAt: serverTimestamp(),
       })
   );
   if (post.authorId !== profile.uid) {
-    notifyOnce(`spark_${id}`, profile, { recipientId: post.authorId, type: 'spark', postId: post.id });
+    notifyOnce(`spark_${id}`, profile, {
+      recipientId: post.authorId,
+      type: 'spark',
+      groupId: post.groupId,
+      groupName: post.groupName,
+      postId: post.id,
+    });
   }
 }
 
 // ---------- Comentários ----------
 
-export function countComments(postId) {
+export function countComments(post) {
   return traced(
     { kind: 'read', op: OperationType.LIST, label: 'Contar comentários', path: 'comments', detail: 'agregação count()' },
-    async () => (await getCountFromServer(query(collection(db, 'comments'), where('postId', '==', postId)))).data().count
+    async () =>
+      (await getCountFromServer(query(collection(db, 'comments'), where('groupId', '==', post.groupId), where('postId', '==', post.id)))).data().count
   );
 }
 
-export function listenComments(postId, onData, onError) {
+export function listenComments(post, onData, onError) {
   logOp({
     kind: 'listen',
     label: 'Ouvir comentários ao vivo',
     path: 'comments',
-    detail: `onde post == ${postId.slice(0, 6)}… (o servidor empurra novidades)`,
+    detail: `grupo ${post.groupName} · post ${post.id.slice(0, 6)}…`,
     ok: true,
   });
   let first = true;
   return onSnapshot(
-    query(collection(db, 'comments'), where('postId', '==', postId), orderBy('createdAt', 'asc'), limit(200)),
+    query(collection(db, 'comments'), where('groupId', '==', post.groupId), where('postId', '==', post.id), orderBy('createdAt', 'asc'), limit(200)),
     (snap) => {
       const changes = snap.docChanges().length;
       logOp({
@@ -404,6 +777,8 @@ export function addComment(post, profile, text) {
       const batch = writeBatch(db);
       batch.set(ref, {
         postId: post.id,
+        groupId: post.groupId,
+        groupVisibility: post.groupVisibility,
         authorId: profile.uid,
         authorHandle: profile.handle,
         authorName: profile.displayName,
@@ -415,6 +790,8 @@ export function addComment(post, profile, text) {
         batch.set(doc(db, 'notifications', `comment_${ref.id}`), notificationData(profile, {
           recipientId: post.authorId,
           type: 'comment',
+          groupId: post.groupId,
+          groupName: post.groupName,
           postId: post.id,
           commentId: ref.id,
           preview: [...text].slice(0, 140).join(''),
@@ -432,67 +809,18 @@ export function deleteComment(commentId) {
   );
 }
 
-// ---------- Seguir ----------
-
-export const followId = (a, b) => `${a}_${b}`;
-
-export function getFollowingIds(uid) {
-  return traced(
-    {
-      kind: 'read',
-      op: OperationType.LIST,
-      label: 'Quem eu sigo',
-      path: 'follows',
-      detail: 'onde seguidor == eu',
-      countDocs: (r) => r.length,
-    },
-    async () =>
-      (await getDocs(query(collection(db, 'follows'), where('followerId', '==', uid), limit(500)))).docs.map(
-        (d) => d.data().followingId
-      )
-  );
-}
-
-export function countFollowers(uid) {
-  return traced(
-    { kind: 'read', op: OperationType.LIST, label: 'Contar seguidores', path: 'follows', detail: 'count() onde seguindo == perfil' },
-    async () => (await getCountFromServer(query(collection(db, 'follows'), where('followingId', '==', uid)))).data().count
-  );
-}
-
-export function countFollowing(uid) {
-  return traced(
-    { kind: 'read', op: OperationType.LIST, label: 'Contar seguindo', path: 'follows', detail: 'count() onde seguidor == perfil' },
-    async () => (await getCountFromServer(query(collection(db, 'follows'), where('followerId', '==', uid)))).data().count
-  );
-}
-
-export async function setFollow(profile, targetUid, on) {
-  const id = followId(profile.uid, targetUid);
-  if (!on) {
-    return traced(
-      { kind: 'write', op: OperationType.DELETE, label: 'Deixar de seguir', path: `follows/${id}` },
-      () => deleteDoc(doc(db, 'follows', id))
-    );
-  }
-  await traced(
-    { kind: 'write', op: OperationType.CREATE, label: 'Seguir', path: `follows/${id}`, detail: 'aresta do grafo social: eu → perfil' },
-    () => setDoc(doc(db, 'follows', id), { followerId: profile.uid, followingId: targetUid, createdAt: serverTimestamp() })
-  );
-  notifyOnce(`follow_${id}`, profile, { recipientId: targetUid, type: 'follow' });
-}
-
-// ---------- Ecos (somem em 24h) ----------
+// ---------- Ecos (somem em 24h, por grupo) ----------
 
 export function createEco(
   profile,
+  group,
   { image, text, aura, filter, mediaType = 'image', mediaProvider = 'inline', mediaRef = '', mediaMime = '', mediaSize = 0, mediaDuration = 0 }
 ) {
   const ref = doc(collection(db, 'ecos'));
   const media = mediaFields({ mediaType, mediaProvider, mediaRef, mediaMime, mediaSize, mediaDuration });
   return traced(
-    { kind: 'write', op: OperationType.CREATE, label: 'Soltar eco (24h)', path: `ecos/${ref.id}` },
-    () => setDoc(ref, { ...authorFields(profile), ...media, image, text, aura, filter, createdAt: serverTimestamp() })
+    { kind: 'write', op: OperationType.CREATE, label: `Soltar eco · ${group.name}`, path: `ecos/${ref.id}` },
+    () => setDoc(ref, { ...groupFields(group), ...authorFields(profile), ...media, image, text, aura, filter, createdAt: serverTimestamp() })
   );
 }
 
@@ -503,29 +831,36 @@ export function deleteEco(ecoId) {
   );
 }
 
-export async function recentEcos(authorIds) {
-  // Margem de 15 min para evitar falhas quando o relógio do celular está levemente atrasado.
+export async function recentGroupsEcos(groups) {
+  const unique = [...new Map((groups || []).map((g) => [g.id, g])).values()];
+  if (!unique.length) return [];
   const cutoff = Timestamp.fromMillis(Date.now() - (23 * 60 + 45) * 60 * 1000);
-  const all = await traced(
-    {
-      kind: 'read',
-      op: OperationType.LIST,
-      label: 'Ecos das últimas 24h',
-      path: 'ecos',
-      detail: 'criado > agora − 24h',
-      countDocs: (r) => r.length,
-    },
-    async () =>
-      snapDocs(await getDocs(query(collection(db, 'ecos'), where('createdAt', '>', cutoff), orderBy('createdAt', 'desc'), limit(100))))
+  const results = await Promise.all(
+    unique.map((g) =>
+      traced(
+        {
+          kind: 'read',
+          op: OperationType.LIST,
+          label: `Ecos 24h · ${g.name}`,
+          path: 'ecos',
+          detail: 'criado > agora − 24h',
+          countDocs: (r) => r.length,
+        },
+        async () =>
+          snapDocs(
+            await getDocs(
+              query(collection(db, 'ecos'), where('groupId', '==', g.id), where('createdAt', '>', cutoff), orderBy('createdAt', 'desc'), limit(40))
+            )
+          )
+      ).catch(() => [])
+    )
   );
-  if (!authorIds) return all;
-  const set = new Set(authorIds);
-  return all.filter((e) => set.has(e.authorId));
+  return results.flat();
 }
 
 // ---------- Sinais (notificações) ----------
 
-function notificationData(profile, { recipientId, type, postId = '', commentId = '', preview = '' }) {
+function notificationData(profile, { recipientId, type, groupId = '', groupName = '', postId = '', commentId = '', preview = '' }) {
   return {
     recipientId,
     actorId: profile.uid,
@@ -533,6 +868,8 @@ function notificationData(profile, { recipientId, type, postId = '', commentId =
     actorName: profile.displayName,
     actorPhoto: profile.photoURL || '',
     type,
+    groupId,
+    groupName,
     postId,
     commentId,
     preview,
@@ -541,7 +878,6 @@ function notificationData(profile, { recipientId, type, postId = '', commentId =
   };
 }
 
-/** Envia sinal idempotente: se já foi enviado antes (re-faísca ou re-seguir), ignora silenciosamente sem erro. */
 async function notifyOnce(id, profile, data) {
   const t0 = performance.now();
   try {
