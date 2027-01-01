@@ -47,9 +47,14 @@ app.get('/firebase-applet-config.json', (_req, res) => {
   res.sendFile(path.join(__dirname, 'firebase-applet-config.json'));
 });
 
+const DEFAULT_DRIVE_FOLDER_ID = '1RVxjkk201bormKhBtO2zgQfJ3OYNSApz';
+
 app.get('/app-config.json', (_req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.json({ googleClientId: readGoogleClientId() });
+  res.json({
+    googleClientId: readGoogleClientId(),
+    driveFolderId: (process.env.GOOGLE_DRIVE_FOLDER_ID || DEFAULT_DRIVE_FOLDER_ID).trim(),
+  });
 });
 
 app.use(

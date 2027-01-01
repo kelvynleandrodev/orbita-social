@@ -4,8 +4,9 @@
 // - Hoje:
 //   1. 'inline': fotos leves comprimidas (< 620 KB) gravadas direto no documento.
 //   2. 'gdrive': fotos originais grandes e vídeos (inclusive > 1 GB!) enviados em
-//      pedaços retomáveis (Resumable Upload de 8 MB) direto do aparelho para o
-//      Google Drive do autor, salvando apenas a referência (fileId) + miniatura no Firestore.
+//      pedaços retomáveis (Resumable Upload de 8 MB) direto do aparelho para a
+//      pasta privada compartilhada da galera no Google Drive (sem link público
+//      aberto — herda a privacidade da pasta!), salvando apenas o fileId + capa no Firestore.
 // - Amanhã (migração sem downtime):
 //   3. 'gcs': basta ativar o adaptador de Google Cloud Storage (V4 Signed URL + CDN)
 //      implementando o mesmo contrato { upload(), getViewUrls(), remove() }.
@@ -23,7 +24,16 @@ const FOLDER_NAME = 'Órbita — Fotos & Vídeos';
 export const CHUNK_SIZE = 8 * 1024 * 1024;
 const MAX_CHUNK_RETRIES = 4;
 
-let cachedFolderId = null;
+let sharedFolderId = '';
+let cachedPersonalFolderId = null;
+
+export function setSharedDriveFolderId(folderId) {
+  sharedFolderId = (folderId || '').trim();
+}
+
+export function getSharedDriveFolderId() {
+  return sharedFolderId;
+}
 
 export function formatBytes(bytes = 0) {
   if (!bytes || bytes < 1024) return `${bytes || 0} B`;
@@ -46,19 +56,20 @@ export function formatDuration(seconds = 0) {
 }
 
 export function resetStorageSession() {
-  cachedFolderId = null;
+  cachedPersonalFolderId = null;
 }
 
-/** Garante/reutiliza a pasta "Órbita — Fotos & Vídeos" no Drive do usuário (escopo drive.file). */
-async function ensureOrbitaFolder() {
-  if (cachedFolderId) return cachedFolderId;
+/** Resolve a pasta de destino: usa a pasta privada central configurada ou cria uma pasta pessoal. */
+async function resolveTargetFolder() {
+  if (sharedFolderId) return { folderId: sharedFolderId, isSharedPrivate: true };
+  if (cachedPersonalFolderId) return { folderId: cachedPersonalFolderId, isSharedPrivate: false };
   const q = encodeURIComponent(
     `name = '${FOLDER_NAME.replace(/'/g, "\\'")}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
   );
   const res = await fetchWorkspaceApi(`${DRIVE_API}/files?q=${q}&fields=files(id,name)&pageSize=1`);
   if (res.files?.length) {
-    cachedFolderId = res.files[0].id;
-    return cachedFolderId;
+    cachedPersonalFolderId = res.files[0].id;
+    return { folderId: cachedPersonalFolderId, isSharedPrivate: false };
   }
   const created = await fetchWorkspaceApi(`${DRIVE_API}/files?fields=id`, {
     method: 'POST',
@@ -67,8 +78,8 @@ async function ensureOrbitaFolder() {
       mimeType: 'application/vnd.google-apps.folder',
     }),
   });
-  cachedFolderId = created.id;
-  return cachedFolderId;
+  cachedPersonalFolderId = created.id;
+  return { folderId: cachedPersonalFolderId, isSharedPrivate: false };
 }
 
 /** Consulta o último byte confirmado pelo Google Drive para retomar após queda de rede. */
@@ -94,6 +105,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * Envia qualquer foto ou vídeo (inclusive > 1 GB!) em pedaços retomáveis de 8 MB
  * direto do navegador para o Google Drive, sem passar pelo servidor do app.
+ *
+ * Quando uma pasta privada central (sharedFolderId) está configurada, o arquivo é
+ * gravado diretamente nela e herda a privacidade da pasta (nenhum link público é criado).
  */
 export async function uploadToDrive(file, { onProgress, signal } = {}) {
   const totalSize = file.size;
@@ -101,18 +115,18 @@ export async function uploadToDrive(file, { onProgress, signal } = {}) {
   const tStart = performance.now();
 
   const token = await getAccessToken({ interactive: true });
-  const folderId = await ensureOrbitaFolder();
+  const { folderId, isSharedPrivate } = await resolveTargetFolder();
 
   logOp({
     kind: 'write',
-    label: 'Iniciar upload retomável (Drive)',
+    label: isSharedPrivate ? 'Iniciar upload na pasta privada (Drive)' : 'Iniciar upload retomável (Drive)',
     path: `drive/resumable · ${formatBytes(totalSize)}`,
     detail: `envio direto em pedaços de ${formatBytes(CHUNK_SIZE)} — sem passar pelo servidor`,
     ok: true,
   });
 
   // Passo 1: abre sessão de Resumable Upload no Google Drive
-  const initRes = await fetch(`${DRIVE_UPLOAD}/files?uploadType=resumable&fields=id,name,mimeType,size`, {
+  const initRes = await fetch(`${DRIVE_UPLOAD}/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size`, {
     method: 'POST',
     signal,
     headers: {
@@ -130,6 +144,11 @@ export async function uploadToDrive(file, { onProgress, signal } = {}) {
   if (initRes.status === 401) {
     clearAccessToken();
     throw new Error('401 Unauthorized: sua sessão do Google Drive expirou. Autorize novamente.');
+  }
+  if (isSharedPrivate && (initRes.status === 403 || initRes.status === 404)) {
+    throw new Error(
+      'Você ainda não tem permissão de Editor na pasta privada da galera no Google Drive. Peça ao administrador para compartilhar a pasta com o seu e-mail do Google.'
+    );
   }
   if (!initRes.ok) {
     const txt = await initRes.text().catch(() => '');
@@ -228,18 +247,23 @@ export async function uploadToDrive(file, { onProgress, signal } = {}) {
 
   if (!uploadedFile?.id) throw new Error('Upload terminou sem ID do arquivo no Drive.');
 
-  // Passo 3: libera leitura por link para que os amigos consigam ver/assistir na Órbita
-  await fetchWorkspaceApi(`${DRIVE_API}/files/${encodeURIComponent(uploadedFile.id)}/permissions`, {
-    method: 'POST',
-    body: JSON.stringify({ role: 'reader', type: 'anyone' }),
-  });
+  // Passo 3: se for pasta pessoal (sem pasta privada compartilhada), libera leitura por link;
+  // se for a pasta privada da galera, mantém 100% privado herdando quem tem acesso à pasta!
+  if (!isSharedPrivate) {
+    await fetchWorkspaceApi(`${DRIVE_API}/files/${encodeURIComponent(uploadedFile.id)}/permissions`, {
+      method: 'POST',
+      body: JSON.stringify({ role: 'reader', type: 'anyone' }),
+    });
+  }
 
   const totalMs = Math.round(performance.now() - tStart);
   logOp({
     kind: 'write',
-    label: 'Mídia salva no Google Drive',
+    label: isSharedPrivate ? 'Mídia salva na pasta privada (Drive)' : 'Mídia salva no Google Drive',
     path: `drive/files/${uploadedFile.id}`,
-    detail: `${formatBytes(totalSize)} em ${totalChunks} pedaço(s) · permissão de leitura por link ativa`,
+    detail: isSharedPrivate
+      ? `${formatBytes(totalSize)} em ${totalChunks} pedaço(s) · privado para o grupo da pasta`
+      : `${formatBytes(totalSize)} em ${totalChunks} pedaço(s) · leitura por link ativa`,
     ms: totalMs,
     ok: true,
   });
@@ -254,7 +278,7 @@ export async function uploadToDrive(file, { onProgress, signal } = {}) {
 
 /** Move um arquivo criado pela Órbita para a lixeira do Google Drive (chamado apenas após confirmação). */
 export async function trashDriveFile(fileId) {
-  await fetchWorkspaceApi(`${DRIVE_API}/files/${encodeURIComponent(fileId)}`, {
+  await fetchWorkspaceApi(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, {
     method: 'PATCH',
     body: JSON.stringify({ trashed: true }),
   });

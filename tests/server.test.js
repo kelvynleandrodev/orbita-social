@@ -124,12 +124,14 @@ describe('server.js HTTP, SPA fallback, headers & traversal protection', () => {
     assert.match(html, /\/js\/app\.js/);
   });
 
-  it('GET /app-config.json returns public googleClientId config with no-cache', async () => {
+  it('GET /app-config.json returns public googleClientId and driveFolderId config with no-cache', async () => {
     const res = await fetch(`${baseUrl}/app-config.json`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('cache-control'), 'no-cache');
     const cfg = await res.json();
     assert.equal(typeof cfg.googleClientId, 'string');
+    assert.equal(typeof cfg.driveFolderId, 'string');
+    assert.ok(cfg.driveFolderId.length >= 10);
   });
 
   it('GET /styles.css serves CSS with no-cache ETag revalidation', async () => {

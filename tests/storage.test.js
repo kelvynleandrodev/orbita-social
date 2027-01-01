@@ -167,6 +167,57 @@ describe('storage.js pluggable adapter & >1 GB chunked Drive Resumable Upload', 
     });
   });
 
+  it('uploads into centralized private shared folder WITHOUT creating public anyone permission, and explains 403 Editor requirement', async () => {
+    let initBody = null;
+    let permCalled = false;
+    const totalSize = 4 * 1024 * 1024;
+    const fakeFile = {
+      name: 'viagem_2011.mp4',
+      type: 'video/mp4',
+      size: totalSize,
+      slice: (start, end) => ({ byteLength: end - start }),
+    };
+
+    const fetchImpl = async (url, init = {}) => {
+      if (url.includes('uploadType=resumable')) {
+        initBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ Location: 'https://upload.example/private-session' }),
+        };
+      }
+      if (url === 'https://upload.example/private-session') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ id: 'privateDriveFile_999' }),
+        };
+      }
+      if (url.includes('/permissions')) {
+        permCalled = true;
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const { mod } = loadStorageWithMocks({ fetchImpl });
+    mod.setSharedDriveFolderId('1RVxjkk201bormKhBtO2zgQfJ3OYNSApz');
+    const res = await mod.uploadToDrive(fakeFile);
+
+    assert.deepEqual(initBody.parents, ['1RVxjkk201bormKhBtO2zgQfJ3OYNSApz']);
+    assert.equal(permCalled, false, 'Shared private folder uploads must NOT create public anyone permissions');
+    assert.equal(res.mediaRef, 'privateDriveFile_999');
+
+    // Verify clear error when friend lacks Editor permission on the shared folder
+    const { mod: mod403 } = loadStorageWithMocks({
+      fetchImpl: async () => ({ ok: false, status: 403, headers: new Headers(), text: async () => 'Forbidden' }),
+    });
+    mod403.setSharedDriveFolderId('1RVxjkk201bormKhBtO2zgQfJ3OYNSApz');
+    await assert.rejects(() => mod403.uploadToDrive(fakeFile), /permissão de Editor na pasta privada/i);
+  });
+
   it('resolveMediaUrls supports inline, gdrive, and future gcs adapters', () => {
     const { mod } = loadStorageWithMocks({ fetchImpl: async () => ({}) });
     assert.equal(mod.resolveMediaUrls({ mediaProvider: 'inline' }).previewEmbedUrl, '');

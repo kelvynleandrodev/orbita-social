@@ -19,6 +19,8 @@ import {
   clearAccessToken,
 } from './googleAuth.js';
 import {
+  setSharedDriveFolderId,
+  getSharedDriveFolderId,
   uploadToDrive,
   trashDriveFile,
   resolveMediaUrls,
@@ -774,7 +776,13 @@ async function hydratePost(el, p, { skipCommentCount = false } = {}) {
   });
   el.querySelector('[data-act="play"]')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    openVideoPlayer(p);
+    const urls = resolveMediaUrls(p);
+    if (!urls.previewEmbedUrl) return toast('Vídeo indisponível.');
+    const mediaBox = el.querySelector('[data-act="media"]');
+    mediaBox.classList.add('is-playing');
+    mediaBox.innerHTML = `<div class="inline-video">
+      <iframe src="${esc(urls.previewEmbedUrl)}" allow="autoplay; fullscreen" allowfullscreen title="Vídeo de ${esc(p.authorName)}"></iframe>
+    </div>`;
   });
 
   // Toque duplo na foto = faísca
@@ -1058,7 +1066,7 @@ function openComposer(initialMode = 'moment') {
         <div class="storage-box" id="storage-box" hidden>
           <label class="storage-toggle" id="drive-toggle-wrap">
             <input type="checkbox" id="use-drive">
-            <span><strong>Guardar original no Google Drive</strong><em>Upload retomável em pedaços de 8 MB (ideal para vídeos e fotos pesadas > 1 GB)</em></span>
+            <span><strong>${getSharedDriveFolderId() ? 'Guardar original na pasta privada da galera (Drive)' : 'Guardar original no Google Drive'}</strong><em>Upload retomável em pedaços de 8 MB (ideal para vídeos e fotos originais > 1 GB)</em></span>
           </label>
           <div id="drive-auth-area"></div>
         </div>
@@ -1258,15 +1266,20 @@ function openComposer(initialMode = 'moment') {
       e.preventDefault();
       if (!file || publishing) return;
 
-      // Confirmação explícita antes de gravar/compartilhar no Google Drive (workspace-integration §2)
+      // Confirmação explícita antes de gravar no Google Drive (workspace-integration §2)
       if (useDrive) {
+        const isShared = Boolean(getSharedDriveFolderId());
         const confirmed = await confirmDialog(
-          'Enviar arquivo original para o seu Google Drive?',
-          'O arquivo será salvo na pasta "Órbita — Fotos & Vídeos" do seu Google Drive e compartilhado em modo somente leitura por link para que seus amigos consigam ver/assistir na Órbita.',
+          isShared ? 'Enviar arquivo para a pasta privada da galera no Drive?' : 'Enviar arquivo original para o seu Google Drive?',
+          isShared
+            ? 'O arquivo será salvo diretamente na pasta privada "Órbita — Acervo da Galera" no Google Drive. Ele permanece privado — apenas quem tem acesso à pasta consegue ver ou assistir.'
+            : 'O arquivo será salvo na pasta "Órbita — Fotos & Vídeos" do seu Google Drive e compartilhado em modo somente leitura por link para que seus amigos consigam ver/assistir na Órbita.',
           'Confirmar envio ao Drive',
           {
             danger: false,
-            details: `<span><strong>Ação:</strong> criar arquivo no Drive + link somente leitura</span><span><strong>Arquivo:</strong> ${esc(file.name || 'mídia')} (${formatBytes(file.size)}) · 1 item</span>`,
+            details: isShared
+              ? `<span><strong>Ação:</strong> enviar arquivo para pasta privada compartilhada no Drive</span><span><strong>Arquivo:</strong> ${esc(file.name || 'mídia')} (${formatBytes(file.size)}) · 1 item</span>`
+              : `<span><strong>Ação:</strong> criar arquivo no Drive + link somente leitura</span><span><strong>Arquivo:</strong> ${esc(file.name || 'mídia')} (${formatBytes(file.size)}) · 1 item</span>`,
           }
         );
         if (!confirmed) return;
@@ -1773,6 +1786,9 @@ function toggleBackstage() {
 async function loadAppConfig() {
   try {
     const cfg = await (await fetch('/app-config.json')).json();
+    if (cfg?.driveFolderId) {
+      setSharedDriveFolderId(cfg.driveFolderId);
+    }
     if (cfg?.googleClientId) {
       setGoogleClientId(cfg.googleClientId);
       initGoogleAuth(cfg.googleClientId);
